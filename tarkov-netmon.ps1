@@ -980,6 +980,17 @@ function Serve-Web {
 }
 
 # ---------------------------------------------------------------- inicio
+# Desliga o "modo de selecao" (QuickEdit) do console: um clique na janela congelaria o processo
+# inteiro (medicao e painel web) ate alguem apertar Esc/Enter.
+try {
+  Add-Type -Namespace NetMon -Name Con -MemberDefinition @"
+[DllImport("kernel32.dll")] public static extern IntPtr GetStdHandle(int h);
+[DllImport("kernel32.dll")] public static extern bool GetConsoleMode(IntPtr h, out uint m);
+[DllImport("kernel32.dll")] public static extern bool SetConsoleMode(IntPtr h, uint m);
+"@
+  $hIn = [NetMon.Con]::GetStdHandle(-10); $mode = 0
+  if ([NetMon.Con]::GetConsoleMode($hIn, [ref]$mode)) { [void][NetMon.Con]::SetConsoleMode($hIn, (($mode -band (-bnot 0x40)) -bor 0x80)) }
+} catch {}
 # marcas antigas nao contam: posiciona no fim do arquivo
 if (Test-Path -LiteralPath $MarksFile) { [void](Read-NewLines $MarksFile) }
 
