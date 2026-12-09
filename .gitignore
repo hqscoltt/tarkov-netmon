@@ -1,0 +1,3 @@
+# dados de medicao de cada pessoa (IPs, horarios) - nao versionar
+dados/
+*.csv
