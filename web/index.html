@@ -32,6 +32,7 @@
   td.num { text-align: right; }
   tr.ref td:first-child { color: var(--ref); }
   tr.dest td { font-weight: 600; }
+  tr.mudo td { opacity: .4; }
   .loss0 { color: var(--ok); } .loss1 { color: var(--warn); } .loss2 { color: var(--bad); } .lossna { color: var(--muted); }
   canvas.spark { width: 100%; min-width: 120px; max-width: 280px; height: 26px; display: block; }
   td.sparkcell { width: 34%; }
@@ -117,12 +118,12 @@ const fmt = (v, d = 0) => (v === null || v === undefined) ? '—' : Number(v).to
 const lossClass = (v, lim) => (v === null || v === undefined) ? 'lossna' : v >= lim * 4 ? 'loss2' : v >= lim ? 'loss1' : 'loss0';
 const TIPO = { gateway: 'gateway', salto: 'salto', destino: 'destino', ref_provedor: 'ref. provedor', ref_externo: 'ref. externo' };
 
-function spark(canvas, hist) {
+function spark(canvas, hist, mudo) {
   const dpr = window.devicePixelRatio || 1;
   const w = canvas.clientWidth, h = canvas.clientHeight;
   canvas.width = w * dpr; canvas.height = h * dpr;
   const g = canvas.getContext('2d'); g.scale(dpr, dpr); g.clearRect(0, 0, w, h);
-  if (!hist || !hist.length) return;
+  if (!hist || !hist.length || mudo) return;
   const ok = hist.filter((v) => v >= 0);
   const max = Math.max(5, ...ok) * 1.15;
   const n = 120, step = w / (n - 1), off = n - hist.length;
@@ -173,12 +174,18 @@ function render(s) {
         `<td class="num" id="r${i}"></td><td class="num" id="l${i}"></td><td class="sparkcell"><canvas class="spark" id="c${i}"></canvas></td></tr>`;
     }).join('');
   }
+  // salto intermediario que nao responde a ping, mas os saltos seguintes respondem: roteador que
+  // ignora ICMP, nao perda real. Fica apagado, sem barra vermelha.
+  const mudo = (a) => a.tipo === 'salto' && a.perda60 !== null && a.perda60 >= 95 &&
+    alvos.some((b) => b.salto > a.salto && b.perda60 !== null && b.perda60 < 50);
   alvos.forEach((a, i) => {
-    $('r' + i).textContent = a.rtt === null ? 'perdido' : fmt(a.rtt) + ' ms';
+    const m = mudo(a);
+    $('r' + i).closest('tr').classList.toggle('mudo', m);
+    $('r' + i).textContent = m ? 'não responde ping' : a.rtt === null ? 'perdido' : fmt(a.rtt) + ' ms';
     const l = $('l' + i);
-    l.textContent = a.perda60 === null ? '—' : fmt(a.perda60, 1) + '%';
-    l.className = 'num ' + lossClass(a.perda60, lim);
-    spark($('c' + i), a.hist);
+    l.textContent = m ? 'ignorar' : a.perda60 === null ? '—' : fmt(a.perda60, 1) + '%';
+    l.className = 'num ' + (m ? 'lossna' : lossClass(a.perda60, lim));
+    spark($('c' + i), a.hist, m);
   });
 
   if (s.raid) {
