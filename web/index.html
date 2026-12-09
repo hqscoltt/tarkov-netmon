@@ -39,18 +39,22 @@
   td.dono { color: var(--muted); font-size: 12px; max-width: 220px; overflow: hidden; text-overflow: ellipsis; }
   .meta { color: var(--muted); font-size: 12px; word-break: break-word; }
   .meta div { margin: 3px 0; }
-  .marks { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; }
-  button { font: inherit; border: 1px solid var(--line); background: #222734; color: var(--text); padding: 7px 12px; border-radius: 8px; cursor: pointer; }
-  button:hover { border-color: var(--accent); }
-  button.big { background: #b4302b; border-color: #d4433c; font-weight: 700; font-size: 16px; padding: 10px 18px; }
-  input[type=text] { font: inherit; background: #0f1115; color: var(--text); border: 1px solid var(--line); border-radius: 8px; padding: 7px 10px; flex: 1; min-width: 160px; }
+
   ul.ev { list-style: none; margin: 0; padding: 0; max-height: 320px; overflow: auto; font-size: 12px; }
   ul.ev li { padding: 3px 0; border-bottom: 1px dashed var(--line); word-break: break-word; }
   ul.ev li .t { color: var(--muted); margin-right: 6px; }
   ul.ev li.jogo { color: var(--bad); } ul.ev li.marca { color: #f0a6ff; }
   .rule { font-size: 12px; color: var(--muted); margin-top: 8px; }
   .full { grid-column: 1 / -1; }
-  #toast { color: var(--ok); font-size: 12px; }
+  .kv { margin: 4px 0; } .kv span { color: var(--muted); }
+  .card { padding: 9px 10px; border-radius: 8px; background: #11141a; border-left: 4px solid var(--ok); margin-bottom: 8px; }
+  .card.bad { border-left-color: var(--bad); } .card.warn { border-left-color: var(--warn); }
+  .card .top { display: flex; justify-content: space-between; gap: 8px; font-weight: 600; }
+  .card .line { font-size: 13px; margin-top: 3px; }
+  .card .small { font-size: 11px; color: var(--muted); margin-top: 4px; word-break: break-all; }
+  .tag { font-size: 11px; font-weight: 700; padding: 1px 8px; border-radius: 999px; white-space: nowrap; }
+  .tag.ok { background: rgba(63,185,80,.15); color: var(--ok); } .tag.bad { background: rgba(248,81,73,.15); color: var(--bad); } .tag.warn { background: rgba(210,153,34,.15); color: var(--warn); }
+  .verdict .num2 { font-size: 12px; color: var(--muted); margin-top: 3px; }
 </style>
 </head>
 <body>
@@ -65,44 +69,33 @@
 </header>
 
 <main>
-  <section class="full">
-    <h2>Marcar travamento</h2>
-    <div class="marks">
-      <button class="big" data-ago="0">TRAVOU AGORA</button>
-      <button data-ago="15">foi há 15 s</button>
-      <button data-ago="30">foi há 30 s</button>
-      <button data-ago="60">foi há 60 s</button>
-      <input type="text" id="nota" placeholder="nota opcional (ex.: teleporte, tiro não registrou)">
-      <span id="toast"></span>
-    </div>
-  </section>
 
   <section>
     <h2 id="tituloCaminho">Alvos sondados (1x por segundo · janela de 60 s)</h2>
     <div id="verdicts"></div>
+    <div style="overflow-x:auto">
     <table>
       <thead><tr><th>salto</th><th>ip</th><th>tipo</th><th>dono (ASN)</th><th class="num">rtt</th><th class="num">perda 60s</th><th>últimos 120 s (vermelho = perdido)</th></tr></thead>
       <tbody id="tb"></tbody>
     </table>
+    </div>
     <div class="rule">Regra: perda em salto intermediário só conta se persistir em todos os saltos seguintes até o destino. O número que vale é o do último salto.</div>
   </section>
 
   <div style="display:grid; gap:14px; align-content:start; min-width:0">
     <section>
       <h2>Raid atual</h2>
-      <div class="meta" id="raidInfo">—</div>
+      <div id="raidInfo">—</div>
     </section>
     <section>
       <h2>Conexão e relógio</h2>
-      <div class="meta">
-        <div id="conexao">—</div>
-        <div id="relogio">—</div>
-        <div id="agora">—</div>
-      </div>
+      <div id="conexao" class="kv">—</div>
+      <div id="relogio" class="kv">—</div>
+      <div id="agora" class="kv">—</div>
     </section>
     <section>
       <h2>Raids desta sessão</h2>
-      <ul class="ev" id="raids"><li class="meta">nenhuma ainda</li></ul>
+      <div id="raids"><div class="meta">nenhuma ainda</div></div>
     </section>
     <section>
       <h2>Eventos</h2>
@@ -140,12 +133,85 @@ function spark(canvas, hist, mudo) {
   hist.forEach((v, i) => { if (v < 0) g.fillRect((i + off) * step - 1, 0, 2, h); });
 }
 
-function verdictBox(title, text, lim) {
-  if (!text) return '';
-  let cls = 'ok';
-  if (/DEGRADACAO|PERDA JA NO GATEWAY|PERDA ATE O PROVEDOR/.test(text)) cls = 'bad';
-  else if (/perda so nas referencias|nao avaliado|SEM DADOS/.test(text)) cls = 'warn';
-  return `<div class="verdict ${cls}"><b>${esc(title)}</b>${esc(text)}</div>`;
+const br = (v) => String(v).replace('.', ',');                 // 6.65 -> 6,65
+const num = (t, re) => { const m = (t || '').match(re); return m ? m[1] : null; };
+let ALVOS = [];
+const donoTxt = (d) => String(d || '').replace('sem dono publico', 'sem dono público').replace('RDAP nao consultado', 'ainda não consultado').replace(/^AS\? /, '');
+const donoDoSalto = (h) => { const a = ALVOS.find((x) => String(x.salto) === String(h)); return a && a.dono && !/^privado|nao consultado/.test(a.dono) ? a.dono.replace(/^AS\S+\s*/, '').replace(/ \[IX\.br\]/, ' (IX.br)') : ''; };
+const qual = (h, ip) => { const d = donoDoSalto(h); return `salto ${h} (${ip}${d ? ' · ' + d : ''})`; };
+
+// Veredito "ultima milha" (referencias fixas): casa -> MGP -> internet
+function milha(t) {
+  if (!t) return null;
+  const g = num(t, /gateway ([\d.]+)%/), p = num(t, /provedor[^|]*?([\d.]+)%/), e = num(t, /externo ([\d.]+)%/);
+  let cls = 'ok', msg;
+  if (/PERDA JA NO GATEWAY/.test(t)) { cls = 'bad'; msg = 'Perda dentro de casa: entre o PC e o roteador (cabo, roteador ou placa de rede).'; }
+  else if (/PERDA ATE O PROVEDOR/.test(t)) { cls = 'bad'; msg = 'Perda entre a sua casa e a MGP (fibra, ONU ou rede de acesso).'; }
+  else if (/perda so nas referencias/.test(t)) { cls = 'warn'; msg = 'Casa e MGP sem perda. A perda aparece só depois da MGP, na internet.'; }
+  else if (/nao avaliado/.test(t)) { cls = 'warn'; msg = 'Os IPs da MGP não responderam; não dá para avaliar esse trecho.'; }
+  else msg = 'Sem perda em casa, na MGP e na internet.';
+  const nums = g !== null ? `roteador ${br(g)}% · MGP ${p === null ? '—' : br(p) + '%'} · internet ${e === null ? '—' : br(e) + '%'}` : '';
+  return { cls, msg, nums };
+}
+
+// Veredito do caminho ate o servidor da raid
+function caminho(t) {
+  if (!t) return null;
+  const fin = num(t, /([\d.]+)% (?:de perda|no ultimo salto)/);
+  if (/SEM DEGRADACAO/.test(t)) return { cls: 'ok', msg: `Sem perda até o servidor (${br(fin)}% no servidor).`, nums: '' };
+  if (/DEGRADACAO LOCAL/.test(t)) return { cls: 'bad', msg: `${br(fin)}% de perda até o servidor, e ela já começa dentro de casa (no roteador).`, nums: '' };
+  const m = t.match(/PERSISTIR no salto (\d+) \(([^ ,)]+)[^)]*\) com ([\d.]+)%/);
+  const pv = t.match(/Ultimo salto limpo: (\d+) \(([^ ,)]+)/);
+  let msg = `${br(fin)}% de perda até o servidor.`;
+  const dest = ALVOS.find((a) => a.tipo === 'destino');
+  if (m && dest && String(dest.salto) === m[1]) msg += ` Os saltos antes do servidor estão limpos: a perda aparece só no próprio servidor (${m[2]}).`;
+  else if (m) msg += ` A perda começa no ${qual(m[1], m[2])} e segue até o servidor.`;
+  if (pv && !(m && dest && String(dest.salto) === m[1])) msg += ` Até o ${qual(pv[1], pv[2])} estava limpo.`;
+  else if (m) msg += ' Nenhum salto anterior responde limpo; não dá para isolar mais.';
+  return { cls: 'bad', msg, nums: '' };
+}
+
+function verdictBox(title, v) {
+  if (!v) return '';
+  return `<div class="verdict ${v.cls}"><b>${esc(title)}</b>${esc(v.msg)}${v.nums ? `<div class="num2">${esc(v.nums)}</div>` : ''}</div>`;
+}
+
+// Linha do resumo de uma raid -> cartao
+function raidCard(l) {
+  const seg = l.split(' | ').map((s) => s.trim());
+  const pick = (re) => seg.find((s) => re.test(s)) || '';
+  const quando = (seg[0] || '').slice(11, 16), mapa = seg[1], ip = seg[3];
+  const fin = pick(/^ultimo salto/), jogo = pick(/^jogo\(UDP\)/), onde = pick(/^(OK|DEGRADADO)/), meio = pick(/^meio /).replace('meio ', ''), mil = pick(/^ultima milha:/).replace('ultima milha: ', ''), arq = seg[seg.length - 1];
+  const perda = num(fin, /perda ([\d.]+)%/), rtt = num(fin, /rtt (\d+)/);
+  const ruim = /^DEGRADADO/.test(onde);
+  let origem = '';
+  if (/LOCAL/.test(onde)) origem = 'A perda começa dentro de casa (roteador).';
+  else { const m = onde.match(/salto (\d+) \(([^)]+)\)/); if (m) origem = m[2] === ip ? `A perda aparece só no próprio servidor (salto ${m[1]}).` : `A perda começa no salto ${m[1]} (${m[2]}).`; }
+  const mv = milha(mil);
+  const jg = jogo ? `O jogo mediu ${br(num(jogo, /perda ([\d.]+)%/))}% de perda e ${num(jogo, /rtt (\d+)/)} ms.` : '';
+  return `<div class="card ${ruim ? 'bad' : 'ok'}">
+    <div class="top"><span>${esc(quando)} · ${esc(mapa)}</span><span class="tag ${ruim ? 'bad' : 'ok'}">${ruim ? 'com perda' : 'ok'}</span></div>
+    <div class="line">Servidor ${esc(ip)}: ${perda === null ? 'sem dados' : br(perda) + '% de perda'}${rtt ? ', ping ' + rtt + ' ms' : ''}.</div>
+    ${origem ? `<div class="line">${esc(origem)}</div>` : ''}
+    ${mv ? `<div class="line">${esc(mv.msg)}</div>` : ''}
+    ${jg ? `<div class="line">${esc(jg)}</div>` : ''}
+    <div class="small">conexão: ${esc(meio)} · relatório: ${esc(arq)}</div>
+  </div>`;
+}
+
+// Eventos tecnicos -> frase
+function evento(x) {
+  let m;
+  if ((m = x.match(/^INICIO_RAID (\S+) ([\d.]+):(\d+)/))) return ['', `Raid começou: ${m[1]}, servidor ${m[2]}`];
+  if ((m = x.match(/^FIM_RAID \((.*)\)/))) return ['', `Raid terminou (${m[1]})`];
+  if ((m = x.match(/^CAMINHO (.*)/))) { const n = m[1].split(';').length; return ['', `Rota até o servidor mapeada: ${n} saltos`]; }
+  if ((m = x.match(/^CONEXAO (\S+) \| adaptador (.*?) \| link (.*)/))) return ['', `Conexão: ${m[1]}, ${m[3]}`];
+  if (/^CONEXAO Wi-Fi/.test(x)) return ['', 'Conexão: Wi-Fi — ' + x.replace(/^CONEXAO Wi-Fi \| /, '').replace(/ \| /g, ', ')];
+  if (/^RELOGIO/.test(x)) { const d = num(x, /depois ([\d.-]+) s/); return ['', /: OK/.test(x) ? `Relógio sincronizado (diferença ${br(d)} s)` : `Relógio não sincronizado (diferença ${br(d)} s)`]; }
+  if ((m = x.match(/^JOGO_TIMEOUT (.*)/))) return ['jogo', `O jogo registrou TIMEOUT com o servidor`];
+  if ((m = x.match(/^JOGO_STATS rtt=([\d.]+) perda=([\d.]+)/))) return [+m[2] > 0 ? 'jogo' : '', `Medição do jogo: ${br((+m[2]).toFixed(1))}% de perda, ${Math.round(+m[1])} ms`];
+  if (/^MARCA/.test(x)) return ['marca', 'Travamento marcado'];
+  return ['', x];
 }
 
 let rowsKey = '';
@@ -159,18 +225,17 @@ function render(s) {
   $('pMeio').className = 'pill ' + (s.meio === 'cabo' ? 'on' : s.meio === 'Wi-Fi' ? 'err' : 'off');
   $('pMeio').textContent = s.meio ? (s.meio === 'cabo' ? 'cabo' : s.meio) : 'meio ?';
 
+  const alvos = s.alvos || []; ALVOS = alvos;
   $('verdicts').innerHTML =
-    (s.emRaid ? verdictBox('Caminho até o servidor (últimos 60 s)', s.veredito, lim) : '') +
-    verdictBox('Última milha · referências fixas (últimos 60 s)', s.ultimaMilha, lim);
-
-  const alvos = s.alvos || [];
+    (s.emRaid ? verdictBox('Caminho até o servidor (últimos 60 s)', caminho(s.veredito)) : '') +
+    verdictBox('Sua casa → MGP → internet (últimos 60 s)', milha(s.ultimaMilha));
   const key = alvos.map((a) => a.ip).join(',');
   const tb = $('tb');
   if (key !== rowsKey) {
     rowsKey = key;
     tb.innerHTML = alvos.map((a, i) => {
       const cls = a.tipo.startsWith('ref') ? 'ref' : a.tipo === 'destino' ? 'dest' : '';
-      return `<tr class="${cls}"><td>${a.salto < 0 ? 'ref' : a.salto}</td><td>${esc(a.ip)}</td><td>${esc(TIPO[a.tipo] || a.tipo)}</td><td class="dono" title="${esc(a.dono)}">${esc(a.dono)}</td>` +
+      return `<tr class="${cls}"><td>${a.salto < 0 ? 'ref' : a.salto}</td><td>${esc(a.ip)}</td><td>${esc(TIPO[a.tipo] || a.tipo)}</td><td class="dono" title="${esc(donoTxt(a.dono))}">${esc(donoTxt(a.dono))}</td>` +
         `<td class="num" id="r${i}"></td><td class="num" id="l${i}"></td><td class="sparkcell"><canvas class="spark" id="c${i}"></canvas></td></tr>`;
     }).join('');
   }
@@ -190,22 +255,26 @@ function render(s) {
 
   if (s.raid) {
     const r = s.raid;
-    $('raidInfo').innerHTML = `<div><b>${esc(r.mapa)}</b> · servidor ${esc(r.ip)}:${esc(r.porta)}</div>` +
-      `<div>Sid ${esc(r.sid)}</div><div>início ${esc(r.inicio)} · marcas ${r.marcas}</div>` +
-      `<div>caminho: ${r.caminho.map((h) => esc(h.salto + ' ' + h.ip)).join(' → ')}</div>`;
-  } else $('raidInfo').textContent = 'fora de raid — sondando gateway e referências fixas';
+    $('raidInfo').innerHTML = `<div class="kv"><b>${esc(r.mapa)}</b></div>` +
+      `<div class="kv"><span>Servidor:</span> ${esc(r.ip)}${r.porta ? ':' + esc(r.porta) : ''}</div>` +
+      `<div class="kv"><span>Começou às:</span> ${esc(r.inicio.slice(11, 19))}</div>` +
+      `<div class="kv"><span>Rota:</span> ${r.caminho.length} saltos até o servidor</div>` +
+      `<div class="small meta">ID da partida: ${esc(r.sid)}</div>`;
+  } else $('raidInfo').innerHTML = '<div class="kv">Fora de raid.</div><div class="kv meta">Medindo só a sua casa, a MGP e a internet (8.8.8.8 e 1.1.1.1). Ao entrar numa raid, o servidor é detectado sozinho.</div>';
 
-  $('conexao').textContent = 'Conexão: ' + (s.conexao || '—');
-  $('relogio').textContent = 'Relógio: ' + (s.relogio || '—');
-  $('agora').textContent = 'Agora: ' + s.agora;
+  const cx = (s.conexao || '').match(/^(\S+) \| adaptador (.*?) \| link (.*)/);
+  $('conexao').innerHTML = '<span>Conexão:</span> ' + esc(cx ? `${cx[1]}, ${cx[3]}` : (s.conexao || '—').replace(/ \| /g, ', ')) + (cx ? `<div class="small meta">${esc(cx[2])}</div>` : '');
+  const ok = /: OK/.test(s.relogio || ''), dif = num(s.relogio, /depois ([\d.-]+) s/), hr = num(s.relogio, /T(\d\d:\d\d)/);
+  $('relogio').innerHTML = '<span>Relógio:</span> ' + esc(!s.relogio ? '—' : ok ? `sincronizado às ${hr} (diferença de ${br(dif)} s)` : `não sincronizado (diferença de ${br(dif)} s)`);
+  $('agora').innerHTML = '<span>Agora:</span> ' + esc(s.agora.slice(11, 19));
 
   const raids = s.raids || [];
-  $('raids').innerHTML = raids.length ? raids.slice().reverse().map((l) => `<li class="${/DEGRADADO/.test(l) ? 'jogo' : ''}">${esc(l)}</li>`).join('') : '<li class="meta">nenhuma ainda</li>';
+  $('raids').innerHTML = raids.length ? raids.slice().reverse().map(raidCard).join('') : '<div class="meta">Nenhuma raid ainda.</div>';
 
   const ev = (s.eventos || []).slice().reverse().filter((e) => !/^CONEXAO /.test(e.texto) || e === s.eventos[s.eventos.length - 1]);
   $('eventos').innerHTML = ev.map((e) => {
-    const c = /^JOGO_/.test(e.texto) ? 'jogo' : /^MARCA/.test(e.texto) ? 'marca' : '';
-    return `<li class="${c}"><span class="t">${esc(e.t.slice(11, 19))}</span>${esc(e.texto)}</li>`;
+    const [c, txt] = evento(e.texto);
+    return `<li class="${c}" title="${esc(e.texto)}"><span class="t">${esc(e.t.slice(11, 19))}</span>${esc(txt)}</li>`;
   }).join('');
 }
 
@@ -221,15 +290,6 @@ async function tick() {
   }
 }
 
-document.querySelectorAll('button[data-ago]').forEach((b) => b.addEventListener('click', async () => {
-  const ago = b.dataset.ago, nota = encodeURIComponent($('nota').value || '');
-  try {
-    const r = await fetch(`/api/marca?ago=${ago}&nota=${nota}`, { method: 'POST', headers: { 'X-NetMon': '1' } });
-    const j = await r.json();
-    $('toast').textContent = 'marca gravada: ' + j.t.slice(11, 19);
-    $('nota').value = '';
-  } catch (e) { $('toast').textContent = 'falhou ao gravar a marca'; }
-}));
 
 tick();
 </script>
