@@ -33,7 +33,14 @@ param(
   [switch]$Historico,
   [datetime]$Desde = (Get-Date).Date.AddDays(-7),
   [string]$TestTarget,
-  [int]$TestSeconds = 30
+  [int]$TestSeconds = 30,
+  # alvos fixos, sondados SEMPRE (dentro e fora de raid)
+  [string[]]$RefProvedor = @('172.31.255.90', '170.238.151.0', '170.238.151.1'),
+  [string[]]$RefExterno = @('8.8.8.8', '1.1.1.1'),
+  [string]$NtpServer = 'a.st1.ntp.br',
+  [switch]$NoTimeSync,
+  [int]$WebPort = 8765,
+  [switch]$NoBrowser
 )
 
 $ErrorActionPreference = 'Stop'
@@ -51,14 +58,25 @@ if (-not $LogsDir) {
 
 # ---------------------------------------------------------------- utilitarios
 function F($v, [int]$d = 1) { if ($null -eq $v -or ($v -is [string] -and $v -eq '')) { return '' };([double]$v).ToString("F$d", $inv) }
-function Ts([datetime]$t) { $t.ToString('yyyy-MM-dd HH:mm:ss.fff', $inv) }
+# Todos os carimbos de tempo gravados: ISO 8601 com fuso explicito (ex.: 2026-12-09T21:54:03.120-03:00)
+function Ts([datetime]$t) { $t.ToString('yyyy-MM-ddTHH:mm:ss.fffzzz', $inv) }
+function TsMin([datetime]$t) { $t.ToString('yyyy-MM-ddTHH:mmzzz', $inv) }
+# Linha de log do jogo: hora local do PC, sem fuso
 function Parse-Ts([string]$s) { [datetime]::ParseExact($s.Substring(0, 23), 'yyyy-MM-dd HH:mm:ss.fff', $inv) }
+# Aceita ISO com fuso (formato atual) ou o formato antigo sem fuso
+function Parse-Iso([string]$s) {
+  $s = $s.Trim()
+  if ($s -match '[+-]\d\d:\d\d$') { return [DateTimeOffset]::ParseExact($s, 'yyyy-MM-ddTHH:mm:ss.fffzzz', $inv).LocalDateTime }
+  [datetime]::ParseExact($s.Replace('T', ' '), 'yyyy-MM-dd HH:mm:ss.fff', $inv)
+}
+$reIso = '\d{4}-\d\d-\d\d[ T]\d\d:\d\d:\d\d\.\d{3}(?:[+-]\d\d:\d\d)?'
 function Parse-D([string]$s) { [double]::Parse($s.Trim(), [System.Globalization.NumberStyles]::Float, $inv) }
 
 $script:dns = @{}
 function Get-Rdns([string]$ip) {
   if (-not $ip -or $ip -eq '*') { return '' }
   if ($script:dns.ContainsKey($ip)) { return $script:dns[$ip] }
+  if ($script:noDns) { return '' }
   $n = ''
   try {
     $r = Resolve-DnsName -Name $ip -Type PTR -QuickTimeout -DnsOnly -ErrorAction Stop | Where-Object { $_.NameHost } | Select-Object -First 1
@@ -75,6 +93,192 @@ function Get-Gateway {
     Where-Object { $_.NextHop -and $_.NextHop -ne '0.0.0.0' } | Sort-Object RouteMetric | Select-Object -First 1
   if ($r) { return $r.NextHop }
   $null
+}
+
+# ---------------------------------------------------------------- meio de conexao (cabo / Wi-Fi)
+function Get-LinkInfo {
+  $o = [pscustomobject]@{ T = (Get-Date); Medium = '?'; Adapter = ''; Speed = ''; Ssid = ''; Band = ''; Channel = ''; Rssi = ''; Signal = ''; Radio = ''; Rx = ''; Tx = ''; Note = ''; Text = '' }
+  try {
+    $r = Get-NetRoute -DestinationPrefix '0.0.0.0/0' -ErrorAction Stop | Where-Object { $_.NextHop -ne '0.0.0.0' } | Sort-Object RouteMetric | Select-Object -First 1
+    $a = Get-NetAdapter -InterfaceIndex $r.ifIndex -ErrorAction Stop
+    $o.Adapter = "$($a.Name) ($($a.InterfaceDescription))"; $o.Speed = "$($a.LinkSpeed)"
+    $isWifi = ("$($a.PhysicalMediaType) $($a.MediaType) $($a.InterfaceDescription)" -match '802\.11|Wireless|Wi-?Fi|WLAN')
+    if (-not $isWifi) { $o.Medium = 'cabo' }
+    else {
+      $o.Medium = 'Wi-Fi'
+      $lines = @(netsh wlan show interfaces 2>&1 | ForEach-Object { "$_" })
+      function Pick($pat) { foreach ($l in $lines) { if ($l -match $pat) { return $Matches[$Matches.Count - 1].Trim() } }; '' }
+      $o.Ssid = Pick '^\s*SSID\s*:\s*(.+)$'
+      $o.Band = Pick '^\s*(Band|Banda)\s*:\s*(.+)$'
+      $o.Channel = Pick '^\s*(Channel|Canal)\s*:\s*(.+)$'
+      $o.Rssi = Pick '^\s*Rssi\s*:\s*(.+)$'
+      $o.Signal = Pick '^\s*(Signal|Sinal)\s*:\s*(.+)$'
+      $o.Radio = Pick '^\s*(Radio type|Tipo de r\S*dio)\s*:\s*(.+)$'
+      $o.Rx = Pick '^\s*(Receive rate|Taxa de recep\S*o)[^:]*:\s*(.+)$'
+      $o.Tx = Pick '^\s*(Transmit rate|Taxa de transmiss\S*o)[^:]*:\s*(.+)$'
+      if (-not $o.Ssid -and -not $o.Signal) { $o.Note = 'netsh sem dados: ' + (($lines | Where-Object { $_.Trim() } | Select-Object -First 2) -join ' ') }
+    }
+  } catch { $o.Note = "falha ao ler adaptador: $($_.Exception.Message)" }
+  if ($o.Medium -eq 'Wi-Fi') {
+    $o.Text = "Wi-Fi | adaptador $($o.Adapter) | SSID $($o.Ssid) | banda $($o.Band) | canal $($o.Channel) | RSSI $($o.Rssi) | sinal $($o.Signal) | radio $($o.Radio) | taxa rx $($o.Rx) tx $($o.Tx) Mbps $($o.Note)".Trim()
+  } else {
+    $o.Text = "$($o.Medium) | adaptador $($o.Adapter) | link $($o.Speed) $($o.Note)".Trim()
+  }
+  $o
+}
+
+# ---------------------------------------------------------------- relogio
+function Measure-ClockOffset {
+  # w32tm /stripchart nao exige admin; devolve a mediana do deslocamento (s) informado pelo w32tm
+  $vals = @()
+  try {
+    $out = & w32tm /stripchart /computer:$NtpServer /samples:3 /dataonly 2>&1
+    foreach ($l in $out) { if ("$l" -match ',\s*([+-]\d+\.\d+)s') { $vals += (Parse-D $Matches[1]) } }
+  } catch {}
+  if (-not $vals.Count) { return $null }
+  $s = @($vals | Sort-Object); $s[[int][Math]::Floor($s.Count / 2)]
+}
+
+function Invoke-TimeSync {
+  $isAdmin = ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
+  $before = Measure-ClockOffset
+  $res = 'nao executado (-NoTimeSync)'
+  if (-not $NoTimeSync) {
+    $cmd = '/c net start w32time >nul 2>&1 & w32tm /resync /rediscover'
+    try {
+      if ($isAdmin) { $p = Start-Process cmd.exe -ArgumentList $cmd -WindowStyle Hidden -Wait -PassThru }
+      else {
+        Write-Host '  w32tm /resync exige admin: aceite o aviso do Windows (UAC) para sincronizar o relogio...' -ForegroundColor Yellow
+        $p = Start-Process cmd.exe -ArgumentList $cmd -Verb RunAs -WindowStyle Hidden -Wait -PassThru
+      }
+      if ($p.ExitCode -eq 0) { $res = 'OK' } else { $res = "falhou (codigo $($p.ExitCode))" }
+    } catch { $res = 'nao executado (admin recusado no UAC)' }
+  }
+  $after = Measure-ClockOffset
+  $t = Get-Date
+  $txt = "w32tm /resync: $res em $(Ts $t) | deslocamento contra $NtpServer (w32tm): antes $(F $before 3) s, depois $(F $after 3) s"
+  [pscustomobject]@{ T = $t; Result = $res; Before = $before; After = $after; Text = $txt }
+}
+
+# ---------------------------------------------------------------- referencias (gateway / provedor / externo)
+function Get-RefVerdict($stats, [double]$thr) {
+  $gw = @($stats | Where-Object { $_.Type -eq 'gateway' -and $_.Lost -lt $_.Sent }) | Select-Object -First 1
+  $prov = @($stats | Where-Object { $_.Type -eq 'ref_provedor' -and $_.Lost -lt $_.Sent })
+  $ext = @($stats | Where-Object { $_.Type -eq 'ref_externo' -and $_.Lost -lt $_.Sent })
+  # minimo entre os alvos que respondem: um alvo sozinho pode estar limitando ICMP
+  function MinLoss($a) { if (-not $a.Count) { return $null }; ($a | Measure-Object LossPct -Minimum).Minimum }
+  $g = $null; if ($gw) { $g = $gw.LossPct }
+  $p = MinLoss $prov; $e = MinLoss $ext
+  $txt = "gateway $(F $g 2)% | provedor (menor perda entre os que respondem) $(F $p 2)% | externo $(F $e 2)%  -> "
+  if ($null -ne $g -and $g -ge $thr) { $txt += 'PERDA JA NO GATEWAY: problema na rede de casa (cabo/Wi-Fi/roteador/PC).' }
+  elseif ($null -ne $p -and $p -ge $thr) { $txt += 'gateway limpo, PERDA ATE O PROVEDOR: problema na ULTIMA MILHA (entre a casa e o nucleo do provedor), nao no transito.' }
+  elseif ($null -ne $e -and $e -ge $thr) { $txt += 'ate o provedor limpo, perda so nas referencias externas: alem do provedor (transito/peering).' }
+  elseif ($null -eq $p) { $txt += 'nenhuma referencia do provedor respondeu; trecho ate o provedor nao avaliado.' }
+  else { $txt += 'trecho PC -> gateway -> provedor limpo.' }
+  $txt
+}
+
+# ---------------------------------------------------------------- dono do IP (RDAP, com cache local)
+# Consulta https://rdap.org/ip/<ip> (redireciona para registro.br / LACNIC / ARIN / RIPE...) uma vez por IP.
+# Cache em dados\rdap_cache.json; falhas nao vao para o cache e sao tentadas de novo depois de 30 min.
+$RdapCacheFile = Join-Path $OutDir 'rdap_cache.json'
+$script:rdap = @{}
+$script:rdapFail = @{}
+try { [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12 } catch {}
+if (Test-Path -LiteralPath $RdapCacheFile) {
+  try {
+    $c = [System.IO.File]::ReadAllText($RdapCacheFile) | ConvertFrom-Json
+    foreach ($p in $c.PSObject.Properties) { $script:rdap[$p.Name] = $p.Value }
+  } catch {}
+}
+
+function Test-PrivateIp([string]$ip) {
+  $ip -match '^(10\.|127\.|169\.254\.|192\.168\.|172\.(1[6-9]|2\d|3[01])\.|100\.(6[4-9]|[7-9]\d|1[01]\d|12[0-7])\.)'
+}
+
+function Get-RdapLabel([string]$ip) {
+  if (-not $ip -or $ip -eq '*') { return '' }
+  if (Test-PrivateIp $ip) {
+    if ($ip -match '^100\.') { return 'privado (CGNAT, sem dono publico)' }
+    return 'privado (sem dono publico)'
+  }
+  if (-not $script:rdap.ContainsKey($ip)) { return 'RDAP nao consultado' }
+  $x = $script:rdap[$ip]
+  $a = 'AS?'; if ($x.Asn) { $a = "AS$($x.Asn)" }
+  $s = "$a $($x.Org)".Trim()
+  if ("$($x.Asn)" -eq '26162' -or "$($x.Org)" -match 'PTT|IX\.br|Ponto BR') { $s += ' [IX.br]' }
+  $s
+}
+
+function Invoke-RdapLookup([string]$ip) {
+  $r = Invoke-WebRequest -Uri "https://rdap.org/ip/$ip" -UseBasicParsing -TimeoutSec 8 -MaximumRedirection 5 -Headers @{ Accept = 'application/rdap+json, application/json' }
+  $txt = $r.Content; if ($txt -is [byte[]]) { $txt = [System.Text.Encoding]::UTF8.GetString($txt) }
+  $j = $txt | ConvertFrom-Json
+  $asn = ''
+  foreach ($p in $j.PSObject.Properties) {
+    if ($p.Name -match 'autnum') {
+      $v = @($p.Value) | Where-Object { "$_" -match '\d' } | Select-Object -First 1
+      if ($v) { $asn = "$v" -replace '[^\d]', ''; break }
+    }
+  }
+  $org = ''
+  $ents = @($j.entities)
+  $reg = @($ents | Where-Object { $_.roles -contains 'registrant' }) + $ents
+  foreach ($e in $reg) {
+    if (-not $e.vcardArray) { continue }
+    $fn = @($e.vcardArray[1] | Where-Object { $_[0] -eq 'fn' }) | Select-Object -First 1
+    if ($fn -and $fn[3]) { $org = "$($fn[3])"; break }
+  }
+  if (-not $org) { $org = "$($j.name)" }
+  [pscustomobject]@{ Asn = $asn; Org = $org; Net = "$($j.handle)"; Fonte = $r.BaseResponse.ResponseUri.Host; Consultado = (Ts (Get-Date)) }
+}
+
+# Consulta os IPs publicos ainda sem cache, dentro de um limite de tempo (para nunca travar o monitor).
+function Update-Rdap($ips, [int]$budgetSec = 20) {
+  $todo = @($ips | Where-Object { $_ -and $_ -ne '*' -and -not (Test-PrivateIp $_) -and -not $script:rdap.ContainsKey($_) -and
+      -not ($script:rdapFail.ContainsKey($_) -and ((Get-Date) - $script:rdapFail[$_]).TotalMinutes -lt 30) } | Select-Object -Unique)
+  if (-not $todo.Count) { return }
+  $t0 = Get-Date; $new = 0
+  foreach ($ip in $todo) {
+    if (((Get-Date) - $t0).TotalSeconds -ge $budgetSec) { break }
+    try { $script:rdap[$ip] = Invoke-RdapLookup $ip; $new++ }
+    catch { $script:rdapFail[$ip] = Get-Date }
+  }
+  if ($new) {
+    try {
+      $o = New-Object psobject
+      foreach ($k in ($script:rdap.Keys | Sort-Object)) { $o | Add-Member -NotePropertyName $k -NotePropertyValue $script:rdap[$k] }
+      $tmp = $RdapCacheFile + '.tmp'
+      [System.IO.File]::WriteAllText($tmp, ($o | ConvertTo-Json -Depth 4), (New-Object System.Text.UTF8Encoding($false)))
+      Move-Item -LiteralPath $tmp -Destination $RdapCacheFile -Force
+    } catch {}
+  }
+}
+
+# Agrupa os saltos consecutivos pelo dono (ASN): mostra onde uma rede termina e a proxima comeca.
+function Get-AsBoundaries($path) {
+  $out = New-Object System.Collections.Generic.List[object]
+  $seg = $null
+  foreach ($h in $path) {
+    if ($h.Ip -eq '*') { continue }
+    $lab = Get-RdapLabel $h.Ip
+    # agrupa pelo ASN (o mesmo AS pode ter blocos com titulares diferentes); sem ASN, pelo rotulo
+    $key = $lab; if ($lab -like 'privado*') { $key = 'privado' } elseif ($lab -match '^AS(\d+)') { $key = "AS$($Matches[1])" }
+    if ($seg -and $seg.Key -eq $key) {
+      $seg.Last = $h.Hop
+      if ($key -like 'AS*' -and $seg.Label -notlike "*$(($lab -replace '^AS\S+\s*', '') -replace ' \[IX\.br\]', '')*") { $seg.Label += ' / ' + ($lab -replace '^AS\S+\s*', '') }
+      continue
+    }
+    if ($seg) { $out.Add($seg) }
+    $seg = [pscustomobject]@{ Key = $key; Label = $lab; First = $h.Hop; Last = $h.Hop }
+  }
+  if ($seg) { $out.Add($seg) }
+  $lines = New-Object System.Collections.Generic.List[string]
+  foreach ($s in $out) {
+    $r = "salto $($s.First)"; if ($s.Last -ne $s.First) { $r = "saltos $($s.First)-$($s.Last)" }
+    $lines.Add(('  {0,-12} {1}' -f $r, $s.Label))
+  }
+  , $lines.ToArray()
 }
 
 # ---------------------------------------------------------------- parser dos logs do jogo
@@ -296,6 +500,8 @@ function New-Raid($ip, $port, $map, $sid, [datetime]$start) {
     Events  = (New-Object System.Collections.Generic.List[object])
     Game    = (New-Object System.Collections.Generic.List[object])
     Marks   = (New-Object System.Collections.Generic.List[object])
+    Links   = (New-Object System.Collections.Generic.List[object])
+    Clock   = $null
   }
 }
 
@@ -303,32 +509,50 @@ function Write-RaidReport($raid, [string]$summaryFile) {
   $recs = $raid.Records
   if ($recs.Count -eq 0) { return $null }
   $end = $raid.End; if (-not $end) { $end = $recs[$recs.Count - 1].T }
-  $stats = Get-TargetStats $recs
+  $allStats = Get-TargetStats $recs
+  $stats = @($allStats | Where-Object { $_.Type -notlike 'ref_*' })
+  $refStats = @($allStats | Where-Object { $_.Type -like 'ref_*' })
   $v = Get-PathVerdict $stats $LossThreshold
+  $refTxt = Get-RefVerdict $allStats $LossThreshold
   $byIp = @{}; foreach ($s in $stats) { $byIp[$s.Ip] = $s }
-  $L = New-Object System.Collections.Generic.List[string]
+  $sumL = New-Object System.Collections.Generic.List[string]
 
-  $L.Add(('=' * 100))
-  $L.Add("RAID  $($raid.Map)  |  servidor $($raid.Ip):$($raid.Port)  |  Sid $($raid.Sid)")
-  $L.Add("Inicio $(Ts $raid.Start)   Fim $(Ts $end)   Duracao $([int]($end - $raid.Start).TotalMinutes) min   Segundos sondados: $(($recs | Where-Object { $_.Type -eq 'destino' }).Count)")
-  $L.Add(('=' * 100))
-  $L.Add('')
-  $L.Add('REGRA: roteadores de transito limitam a taxa de resposta ICMP. Perda em salto intermediario')
-  $L.Add('SO CONTA SE PERSISTIR em todos os saltos seguintes ate o destino. O numero que vale e o do')
-  $L.Add('ULTIMO SALTO. Saltos marcados "limite ICMP" tem perda que some depois: NAO persiga esses roteadores.')
-  $L.Add('')
-  $L.Add("VEREDITO: $($v.Text)")
+  $sumL.Add(('=' * 100))
+  $sumL.Add("RAID  $($raid.Map)  |  servidor $($raid.Ip):$($raid.Port)  |  Sid $($raid.Sid)")
+  $sumL.Add("Inicio $(Ts $raid.Start)   Fim $(Ts $end)   Duracao $([int]($end - $raid.Start).TotalMinutes) min   Segundos sondados: $(($recs | Where-Object { $_.Type -eq 'destino' }).Count)")
+  $sumL.Add("Todos os horarios em ISO 8601 com fuso ($($raid.Start.ToString('zzz')))")
+  if ($raid.Clock) { $sumL.Add("RELOGIO: $($raid.Clock.Text)") } else { $sumL.Add('RELOGIO: sincronizacao nao registrada nesta sessao') }
+  $links = $raid.Links.ToArray()
+  if (-not $links.Count) { $sumL.Add('MEIO DE CONEXAO: nao registrado') }
+  else {
+    $meds = @($links | ForEach-Object { $_.Medium } | Select-Object -Unique)
+    if ($meds.Count -eq 1 -and $meds[0] -eq 'cabo') {
+      $sumL.Add("MEIO DE CONEXAO: CABO em todas as $($links.Count) amostras (1/min) -> Wi-Fi DESCARTADO. $($links[0].Text)")
+    } else {
+      $sumL.Add("MEIO DE CONEXAO: $($meds -join ' + ')  ($($links.Count) amostras, 1 por minuto):")
+      foreach ($k in $links) { $sumL.Add("  $(Ts $k.T)  $($k.Text)") }
+    }
+  }
+  $sumL.Add(('=' * 100))
+  $sumL.Add('')
+  $sumL.Add('REGRA: roteadores de transito limitam a taxa de resposta ICMP. Perda em salto intermediario')
+  $sumL.Add('SO CONTA SE PERSISTIR em todos os saltos seguintes ate o destino. O numero que vale e o do')
+  $sumL.Add('ULTIMO SALTO. Saltos marcados "limite ICMP" tem perda que some depois: NAO persiga esses roteadores.')
+  $sumL.Add('')
+  $sumL.Add("VEREDITO DO CAMINHO: $($v.Text)")
+  $sumL.Add("ULTIMA MILHA (referencias fixas): $refTxt")
   foreach ($g in $raid.Game) {
-    $L.Add("Medido pelo proprio jogo (UDP real, porta $($raid.Port)): rtt $(F $g.Rtt 1) ms, perda $(F $g.LossPct 2)%  [fim $(Ts $g.T)]")
+    $sumL.Add("Medido pelo proprio jogo (UDP real, porta $($raid.Port)): rtt $(F $g.Rtt 1) ms, perda $(F $g.LossPct 2)%  [fim $(Ts $g.T)]")
     if ($v.Final -and -not $v.Degraded -and $g.LossPct -ge $LossThreshold) {
-      $L.Add('  ATENCAO: o jogo viu perda UDP mas o ICMP ate o servidor esta limpo -> possivel tratamento diferente de UDP no caminho, ou problema no servidor.')
+      $sumL.Add('  ATENCAO: o jogo viu perda UDP mas o ICMP ate o servidor esta limpo -> possivel tratamento diferente de UDP no caminho, ou problema no servidor.')
     }
   }
   $tos = @($raid.Events | Where-Object { $_.Text -like 'JOGO_TIMEOUT*' })
-  if ($tos.Count) { foreach ($e in $tos) { $L.Add("Evento do jogo: $(Ts $e.T)  $($e.Text)") } }
-  $L.Add('')
-  $L.Add('CAMINHO (traceroute no inicio da raid) e medicao por salto:')
-  $L.Add(('{0,4}  {1,-15} {2,-8} {3,6} {4,6} {5,8}  {6,6} {7,6} {8,6} {9,6} {10,6}  {11,-22} {12}' -f 'salto', 'ip', 'tipo', 'env', 'perd', 'perda%', 'min', 'media', 'p95', 'max', 'jitter', 'nota', 'dns reverso'))
+  if ($tos.Count) { foreach ($e in $tos) { $sumL.Add("Evento do jogo: $(Ts $e.T)  $($e.Text)") } }
+  $sumL.Add('')
+  Update-Rdap (@($raid.Path | ForEach-Object { $_.Ip }) + @($allStats | ForEach-Object { $_.Ip })) 20
+  $sumL.Add('CAMINHO (traceroute no inicio da raid) e medicao por salto:')
+  $sumL.Add(('{0,4}  {1,-15} {2,-8} {3,6} {4,6} {5,8}  {6,6} {7,6} {8,6} {9,6} {10,6}  {11,-22} {12,-45} {13}' -f 'salto', 'ip', 'tipo', 'env', 'perd', 'perda%', 'min', 'media', 'p95', 'max', 'jitter', 'nota', 'dono (ASN / organizacao, RDAP)', 'dns reverso'))
   $rows = New-Object System.Collections.Generic.List[object]
   $gwS = $stats | Where-Object { $_.Type -eq 'gateway' } | Select-Object -First 1
   if ($gwS -and -not ($raid.Path | Where-Object { $_.Ip -eq $gwS.Ip })) { $rows.Add([pscustomobject]@{ Hop = 0; Ip = $gwS.Ip }) }
@@ -336,47 +560,66 @@ function Write-RaidReport($raid, [string]$summaryFile) {
   if (-not ($raid.Path | Where-Object { $_.Ip -eq $raid.Ip })) { $rows.Add([pscustomobject]@{ Hop = '?'; Ip = $raid.Ip }) }
   foreach ($h in $rows) {
     $s = $null; if ($byIp.ContainsKey($h.Ip)) { $s = $byIp[$h.Ip] }
-    if (-not $s) { $L.Add(('{0,4}  {1,-15} {2}' -f $h.Hop, $h.Ip, 'sem resposta no traceroute (nao sondado)')); continue }
+    if (-not $s) { $sumL.Add(('{0,4}  {1,-15} {2}' -f $h.Hop, $h.Ip, ('sem resposta no traceroute (nao sondado)  ' + (Get-RdapLabel $h.Ip)).Trim())); continue }
     $nota = ''
     if ($s.Lost -eq $s.Sent) { $nota = 'nao responde ICMP' }
     elseif ($v.Ignored | Where-Object { $_.Ip -eq $s.Ip }) { $nota = 'limite ICMP - ignorar' }
     if ($v.Degraded -and $v.Origin -and $s.Hop -ge $v.Origin.Hop -and $s.Lost -lt $s.Sent -and $s.Hop -le $v.Final.Hop) { $nota = 'PERDA PERSISTE' }
     if ($v.Degraded -and $v.Origin -and $s.Ip -eq $v.Origin.Ip) { $nota = '<< ORIGEM DA PERDA' }
     if ($v.Final -and $s.Ip -eq $v.Final.Ip) { $nota = ($nota + ' [NUMERO QUE VALE]').Trim() }
-    $L.Add(('{0,4}  {1,-15} {2,-8} {3,6} {4,6} {5,8}  {6,6} {7,6} {8,6} {9,6} {10,6}  {11,-22} {12}' -f $h.Hop, $s.Ip, $s.Type, $s.Sent, $s.Lost, (F $s.LossPct 2), (F $s.Min 0), (F $s.Avg 1), (F $s.P95 0), (F $s.Max 0), (F $s.Jitter 1), $nota, (Get-Rdns $s.Ip)))
+    $sumL.Add(('{0,4}  {1,-15} {2,-8} {3,6} {4,6} {5,8}  {6,6} {7,6} {8,6} {9,6} {10,6}  {11,-22} {12,-45} {13}' -f $h.Hop, $s.Ip, $s.Type, $s.Sent, $s.Lost, (F $s.LossPct 2), (F $s.Min 0), (F $s.Avg 1), (F $s.P95 0), (F $s.Max 0), (F $s.Jitter 1), $nota, (Get-RdapLabel $s.Ip), (Get-Rdns $s.Ip)))
   }
 
+  $sumL.Add('')
+  $sumL.Add('FRONTEIRAS ENTRE REDES no caminho (dono de cada IP via RDAP; onde uma rede termina e a proxima comeca):')
+  foreach ($x in (Get-AsBoundaries $raid.Path)) { $sumL.Add($x) }
+  $sumL.Add('')
+  $sumL.Add('REFERENCIAS FIXAS (sondadas sempre, 1x/s): trecho PC -> gateway -> provedor -> internet')
+  $sumL.Add(('{0,-15} {1,-13} {2,6} {3,6} {4,8}  {5,6} {6,6} {7,6} {8,6}  {9}' -f 'ip', 'tipo', 'env', 'perd', 'perda%', 'min', 'media', 'p95', 'max', 'dono (RDAP)'))
+  foreach ($s in @(@($stats | Where-Object { $_.Type -eq 'gateway' }) + $refStats)) {
+    $sumL.Add(('{0,-15} {1,-13} {2,6} {3,6} {4,8}  {5,6} {6,6} {7,6} {8,6}  {9}' -f $s.Ip, $s.Type, $s.Sent, $s.Lost, (F $s.LossPct 2), (F $s.Min 0), (F $s.Avg 1), (F $s.P95 0), (F $s.Max 0), (Get-RdapLabel $s.Ip)))
+  }
+  $sumL.Add("LEITURA: $refTxt")
+
   if ($v.Final) {
-    $L.Add('')
-    $L.Add("LINHA DO TEMPO do ultimo salto ($($v.Final.Ip)), por minuto  (<< = perda >= 2%):")
-    $fr = @($recs | Where-Object { $_.Ip -eq $v.Final.Ip })
-    foreach ($grp in ($fr | Group-Object { $_.T.ToString('HH:mm') })) {
+    $sumL.Add('')
+    $sumL.Add("LINHA DO TEMPO por minuto (<< = perda >= 2% no ultimo salto $($v.Final.Ip)):")
+    $sumL.Add(('  {0,-22} {1,9} {2,8} {3,8} {4,9} {5,10}' -f 'minuto', 'ultimo%', 'media', 'max', 'gateway%', 'provedor%'))
+    foreach ($grp in ($recs | Group-Object { TsMin $_.T })) {
       $st = Get-TargetStats $grp.Group
-      $flag = ''; if ($st[0].LossPct -ge 2) { $flag = '<<' }
-      $L.Add(('  {0}  perda {1,6}%  media {2,6} ms  max {3,6} ms  {4}' -f $grp.Name, (F $st[0].LossPct 1), (F $st[0].Avg 1), (F $st[0].Max 0), $flag))
+      $fs = $st | Where-Object { $_.Ip -eq $v.Final.Ip } | Select-Object -First 1
+      if (-not $fs) { continue }
+      $gs = $st | Where-Object { $_.Type -eq 'gateway' } | Select-Object -First 1
+      $ps = @($st | Where-Object { $_.Type -eq 'ref_provedor' -and $_.Lost -lt $_.Sent })
+      $pmin = $null; if ($ps.Count) { $pmin = ($ps | Measure-Object LossPct -Minimum).Minimum }
+      $gl = $null; if ($gs) { $gl = $gs.LossPct }
+      $flag = ''; if ($fs.LossPct -ge 2) { $flag = '<<' }
+      $sumL.Add(('  {0,-22} {1,9} {2,8} {3,8} {4,9} {5,10}  {6}' -f $grp.Name, (F $fs.LossPct 1), (F $fs.Avg 1), (F $fs.Max 0), (F $gl 1), (F $pmin 1), $flag))
     }
   }
 
-  $L.Add('')
-  $L.Add('MARCAS DE TRAVAMENTO (janela de 15 s antes ate 5 s depois de cada marca):')
+  $sumL.Add('')
+  $sumL.Add('MARCAS DE TRAVAMENTO (janela de 15 s antes ate 5 s depois de cada marca):')
   $marks = @($raid.Marks | Where-Object { $_.T -ge $raid.Start.AddSeconds(-5) -and $_.T -le $end.AddSeconds(5) } | Sort-Object T)
-  if (-not $marks.Count) { $L.Add('  (nenhuma marca nesta raid)') }
+  if (-not $marks.Count) { $sumL.Add('  (nenhuma marca nesta raid)') }
   foreach ($m in $marks) {
     $a = $m.T.AddSeconds(-15); $b = $m.T.AddSeconds(5)
     $wr = @($recs | Where-Object { $_.T -ge $a -and $_.T -le $b })
     $nt = ''; if ($m.Note) { $nt = " ($($m.Note))" }
-    if (-not $wr.Count) { $L.Add("  $($m.T.ToString('HH:mm:ss'))$nt : sem medicoes nessa janela"); continue }
-    $ws = Get-TargetStats $wr
+    if (-not $wr.Count) { $sumL.Add("  $(Ts $m.T)$nt : sem medicoes nessa janela"); continue }
+    $wsAll = Get-TargetStats $wr
+    $ws = @($wsAll | Where-Object { $_.Type -notlike 'ref_*' })
     $wv = Get-PathVerdict $ws $LossThreshold
-    $L.Add("  $($m.T.ToString('HH:mm:ss'))$nt : $($wv.Text)")
-    if ($wv.Final) { $L.Add("      ultimo salto na janela: perda $(F $wv.Final.LossPct 1)%, rtt medio $(F $wv.Final.Avg 1) ms, max $(F $wv.Final.Max 0) ms") }
+    $sumL.Add("  $(Ts $m.T)$nt : $($wv.Text)")
+    if ($wv.Final) { $sumL.Add("      ultimo salto na janela: perda $(F $wv.Final.LossPct 1)%, rtt medio $(F $wv.Final.Avg 1) ms, max $(F $wv.Final.Max 0) ms") }
+    $sumL.Add("      referencias na janela: $(Get-RefVerdict $wsAll $LossThreshold)")
     $near = @($raid.Events | Where-Object { $_.Text -like 'JOGO_*' -and $_.T -ge $m.T.AddSeconds(-30) -and $_.T -le $m.T.AddSeconds(10) })
-    foreach ($e in $near) { $L.Add("      evento do jogo perto: $($e.T.ToString('HH:mm:ss')) $($e.Text)") }
+    foreach ($e in $near) { $sumL.Add("      evento do jogo perto: $(Ts $e.T) $($e.Text)") }
   }
 
   $name = 'relatorio_{0}_{1}_{2}.txt' -f $raid.Start.ToString('yyyy-MM-dd_HH-mm-ss'), ($raid.Map -replace '[^\w\.-]', '_'), $raid.Ip
   $path = Join-Path $OutDir $name
-  [System.IO.File]::WriteAllLines($path, $L, (New-Object System.Text.UTF8Encoding($true)))
+  [System.IO.File]::WriteAllLines($path, $sumL, (New-Object System.Text.UTF8Encoding($true)))
   $raid.Report = $path
 
   $gameTxt = ''
@@ -388,7 +631,10 @@ function Write-RaidReport($raid, [string]$summaryFile) {
     if ($v.Origin.Type -eq 'gateway') { $where = "DEGRADADO - LOCAL (gateway $($v.Origin.Ip))" }
     else { $where = "DEGRADADO - persiste a partir do salto $($v.Origin.Hop) ($($v.Origin.Ip))" }
   }
-  $line = '{0} | {1,-12} | {2,-28} | {3,-15} | {4}{5} | {6} | {7}' -f $raid.Start.ToString('yyyy-MM-dd HH:mm'), $raid.Map, $raid.Sid, $raid.Ip, $finalTxt, $gameTxt, $where, $name
+  $med = 'meio ?'
+  if ($raid.Links.Count) { $med = 'meio ' + ((@($raid.Links | ForEach-Object { $_.Medium } | Select-Object -Unique)) -join '+') }
+  $refShort = ($refTxt -split '  -> ', 2)[-1].Trim()
+  $line = '{0} | {1,-12} | {2,-28} | {3,-15} | {4}{5} | {6} | {7} | ultima milha: {8} | {9}' -f (TsMin $raid.Start), $raid.Map, $raid.Sid, $raid.Ip, $finalTxt, $gameTxt, $where, $med, $refShort, $name
   if ($summaryFile) { [System.IO.File]::AppendAllText($summaryFile, $line + "`r`n", (New-Object System.Text.UTF8Encoding($true))) }
   $line
 }
@@ -406,12 +652,12 @@ if ($Historico) {
           $out.Add($cur)
         }
         'timeout' { if ($cur -and $e.Ip -eq $cur.Ip) { $cur.Timeouts++; $cur.TimeoutsEm = ($cur.TimeoutsEm + ' ' + $e.T.ToString('HH:mm:ss')).Trim() } }
-        'stats'   { if ($cur -and $e.Ip -eq $cur.Ip) { $cur.Fim = $e.T; $cur.RttJogo = [Math]::Round($e.Rtt, 1); $cur.PerdaJogoPct = [Math]::Round($e.LossPct, 3); $cur = $null } }
+        'stats'   { if ($cur -and $e.Ip -eq $cur.Ip) { $cur.Fim = $e.T; $cur.RttJogo = (F $e.Rtt 1); $cur.PerdaJogoPct = (F $e.LossPct 3); $cur = $null } }
       }
     }
   }
   $csv = Join-Path $OutDir 'historico_jogo.csv'
-  $out | Select-Object Inicio, Fim, Mapa, Sid, Servidor, RttJogo, PerdaJogoPct, Timeouts, TimeoutsEm | Export-Csv -LiteralPath $csv -NoTypeInformation -Encoding UTF8
+  $out | Select-Object @{n = 'Inicio'; e = { Ts $_.Inicio } }, @{n = 'Fim'; e = { if ($_.Fim) { Ts $_.Fim } } }, Mapa, Sid, Servidor, RttJogo, PerdaJogoPct, Timeouts, TimeoutsEm | Export-Csv -LiteralPath $csv -NoTypeInformation -Encoding UTF8
   $out | Select-Object @{n = 'Inicio'; e = { $_.Inicio.ToString('dd/MM HH:mm') } }, @{n = 'Fim'; e = { if ($_.Fim) { $_.Fim.ToString('HH:mm') } } }, Mapa, Sid, Servidor, RttJogo, PerdaJogoPct, Timeouts, TimeoutsEm | Format-Table -AutoSize | Out-String -Width 220 | Write-Host
   Write-Host "Perda e RTT acima sao os medidos pelo proprio jogo (media da conexao inteira, UDP real)."
   Write-Host "CSV: $csv"
@@ -423,16 +669,21 @@ if ($Report) {
   $rows = Import-Csv -LiteralPath $Report
   $raids = New-Object System.Collections.Generic.List[object]
   $cur = $null
+  $sessClock = $null
   foreach ($row in $rows) {
-    $t = [datetime]::ParseExact($row.timestamp, 'yyyy-MM-dd HH:mm:ss.fff', $inv)
+    $t = Parse-Iso $row.timestamp
     if ($row.tipo -eq 'evento') {
       $ev = $row.evento
-      if ($ev -like 'INICIO_RAID*') { $cur = New-Raid $row.servidor_ip $row.servidor_porta $row.mapa $row.raid_sid $t; $raids.Add($cur); continue }
+      if ($ev -like 'RELOGIO *') { $sessClock = [pscustomobject]@{ T = $t; Text = $ev.Substring(8) }; if ($cur) { $cur.Clock = $sessClock }; continue }
+      if ($ev -like 'INICIO_RAID*') { $cur = New-Raid $row.servidor_ip $row.servidor_porta $row.mapa $row.raid_sid $t; $cur.Clock = $sessClock; $raids.Add($cur); continue }
       if (-not $cur) { continue }
       if ($ev -like 'CAMINHO *') {
         $cur.Path = @(($ev.Substring(8) -split ';') | Where-Object { $_ } | ForEach-Object { $p = $_ -split '='; [pscustomobject]@{ Hop = [int]$p[0]; Ip = $p[1] } })
-      } elseif ($ev -match '^MARCA (\d{4}-\d\d-\d\d \d\d:\d\d:\d\d\.\d{3}) ?(.*)$') {
-        $cur.Marks.Add([pscustomobject]@{ T = [datetime]::ParseExact($Matches[1], 'yyyy-MM-dd HH:mm:ss.fff', $inv); Note = $Matches[2] })
+      } elseif ($ev -like 'CONEXAO *') {
+        $txt = $ev.Substring(8)
+        $cur.Links.Add([pscustomobject]@{ T = $t; Medium = ($txt -split '\|')[0].Trim(); Text = $txt })
+      } elseif ($ev -match "^MARCA ($reIso) ?(.*)$") {
+        $cur.Marks.Add([pscustomobject]@{ T = (Parse-Iso $Matches[1]); Note = $Matches[2] })
       } elseif ($ev -match '^JOGO_STATS rtt=([\d\.]+) perda=([\d\.]+)') {
         $cur.Game.Add([pscustomobject]@{ T = $t; Rtt = (Parse-D $Matches[1]); LossPct = (Parse-D $Matches[2]) })
         $cur.Events.Add([pscustomobject]@{ T = $t; Text = $ev })
@@ -442,7 +693,8 @@ if ($Report) {
     }
     if ($cur -and $row.em_raid -eq '1') {
       $rtt = $null; if ($row.rtt_ms) { $rtt = Parse-D $row.rtt_ms }
-      $cur.Records.Add([pscustomobject]@{ T = $t; Hop = [int]$row.salto; Ip = $row.ip; Type = $row.tipo; Ok = ($row.perdido -eq '0'); Rtt = $rtt })
+      $hop = -1; if ($row.salto -match '^-?\d+$') { $hop = [int]$row.salto }
+      $cur.Records.Add([pscustomobject]@{ T = $t; Hop = $hop; Ip = $row.ip; Type = $row.tipo; Ok = ($row.perdido -eq '0'); Rtt = $rtt })
     }
   }
   $sum = Join-Path $OutDir ('resumo_' + [IO.Path]::GetFileNameWithoutExtension($Report) + '.txt')
@@ -453,18 +705,33 @@ if ($Report) {
 }
 
 # ================================================================ modo AO VIVO
-$csvPath = Join-Path $OutDir ('netmon_{0}.csv' -f (Get-Date -Format 'yyyy-MM-dd_HH-mm'))
-$SummaryFile = Join-Path $OutDir ('resumo_netmon_{0}.txt' -f (Get-Date -Format 'yyyy-MM-dd_HH-mm'))
+$stamp = Get-Date -Format 'yyyy-MM-dd_HH-mm'
+$csvPath = Join-Path $OutDir ('netmon_{0}.csv' -f $stamp)
+$SummaryFile = Join-Path $OutDir ('resumo_netmon_{0}.txt' -f $stamp)
+$WebDir = Join-Path $PSScriptRoot 'web'
 $script:w = New-Object System.IO.StreamWriter($csvPath, $false, (New-Object System.Text.UTF8Encoding($false)))
 $script:w.AutoFlush = $true
 $script:w.WriteLine('timestamp,em_raid,raid_sid,mapa,servidor_ip,servidor_porta,salto,tipo,ip,rtt_ms,perdido,perda_60s_pct,evento')
 
 $script:raid = $null
 $script:lastRaid = $null
-$script:win = @{}
+$script:win = @{}       # ip -> ultimas 60 amostras (perdido sim/nao)
+$script:hist = @{}      # ip -> ultimas 120 amostras de rtt (-1 = perdido), para o painel web
+$script:sessAgg = @{}   # ip -> totais da sessao inteira
 $script:gw = Get-Gateway
 $script:pendingDisc = $null
 $script:sessionLines = New-Object System.Collections.Generic.List[string]
+$script:recent = New-Object System.Collections.Generic.List[object]
+$script:clock = $null
+$script:link = $null
+$script:http = $null
+$script:httpTask = $null
+$gameRunning = $false
+
+$script:refs = @(
+  @($RefProvedor | Where-Object { $_ } | ForEach-Object { [pscustomobject]@{ Hop = -1; Ip = $_; Type = 'ref_provedor' } }) +
+  @($RefExterno | Where-Object { $_ } | ForEach-Object { [pscustomobject]@{ Hop = -1; Ip = $_; Type = 'ref_externo' } })
+)
 
 function Write-Row([datetime]$t, $hop, $type, $ip, $rtt, $lost, $loss60, [string]$ev) {
   $r = $script:raid
@@ -479,6 +746,8 @@ function Write-Event([string]$text, $t) {
   if (-not $t) { $t = Get-Date }
   Write-Row $t '-' 'evento' '' $null $null $null $text
   if ($script:raid) { $script:raid.Events.Add([pscustomobject]@{ T = $t; Text = $text }) }
+  $script:recent.Add([pscustomobject]@{ t = (Ts $t); texto = $text })
+  while ($script:recent.Count -gt 40) { $script:recent.RemoveAt(0) }
 }
 
 function Push-Win([string]$ip, [bool]$lost) {
@@ -489,10 +758,53 @@ function Push-Win([string]$ip, [bool]$lost) {
   100.0 * $c / $q.Count
 }
 
+function Push-Hist([string]$ip, $rtt, [bool]$lost) {
+  if (-not $script:hist.ContainsKey($ip)) { $script:hist[$ip] = New-Object 'System.Collections.Generic.Queue[double]' }
+  $v = -1.0; if (-not $lost -and $null -ne $rtt) { $v = [double]$rtt }
+  $q = $script:hist[$ip]; $q.Enqueue($v)
+  while ($q.Count -gt 120) { [void]$q.Dequeue() }
+}
+
+function Add-SessAgg($tg, [bool]$lost) {
+  if (-not $script:sessAgg.ContainsKey($tg.Ip)) { $script:sessAgg[$tg.Ip] = [pscustomobject]@{ Hop = $tg.Hop; Ip = $tg.Ip; Type = $tg.Type; Sent = 0; Lost = 0; LossPct = 0.0 } }
+  $a = $script:sessAgg[$tg.Ip]; $a.Sent++; if ($lost) { $a.Lost++ }
+  $a.LossPct = 100.0 * $a.Lost / $a.Sent
+}
+
+# Alvos desta rodada: caminho da raid (ou so o gateway fora de raid) + referencias fixas, sempre.
+function Get-CurrentTargets {
+  $base = @()
+  if ($script:raid) { $base = @($script:raid.Targets) }
+  elseif ($script:gw) { $base = @([pscustomobject]@{ Hop = 0; Ip = $script:gw; Type = 'gateway' }) }
+  $seen = @{}; foreach ($b in $base) { $seen[$b.Ip] = $true }
+  , @($base + @($script:refs | Where-Object { -not $seen.ContainsKey($_.Ip) }))
+}
+
+# Estatisticas da janela de 60 s, no formato que Get-PathVerdict / Get-RefVerdict usam.
+function Get-LiveStats {
+  $out = New-Object System.Collections.Generic.List[object]
+  foreach ($tg in (Get-CurrentTargets)) {
+    $q = $null; if ($script:win.ContainsKey($tg.Ip)) { $q = $script:win[$tg.Ip] }
+    $sent = 0; $lost = 0
+    if ($q) { $sent = $q.Count; foreach ($x in $q) { if ($x) { $lost++ } } }
+    $lp = $null; if ($sent) { $lp = 100.0 * $lost / $sent }
+    $out.Add([pscustomobject]@{ Hop = $tg.Hop; Ip = $tg.Ip; Type = $tg.Type; Sent = $sent; Lost = $lost; LossPct = $lp })
+  }
+  , $out.ToArray()
+}
+
+function Sample-Link {
+  $k = Get-LinkInfo
+  $script:link = $k
+  Write-Event ('CONEXAO ' + $k.Text)
+  if ($script:raid) { $script:raid.Links.Add($k) }
+}
+
 function Start-Raid($ip, $port, $map, $sid, [datetime]$t, [string]$why = '') {
   if ($script:raid) { Finish-Raid 'nova raid sem desconexao registrada' }
   $script:raid = New-Raid $ip $port $map $sid $t
-  $script:win = @{}
+  $script:raid.Clock = $script:clock
+  foreach ($k in @($script:win.Keys)) { if (-not ($script:refs | Where-Object { $_.Ip -eq $k })) { $script:win.Remove($k) } }
   Write-Host ''
   Write-Host ("[{0}] RAID DETECTADA {1}  servidor {2}:{3}  Sid {4} {5}" -f (Get-Date -Format 'HH:mm:ss'), $map, $ip, $port, $sid, $why) -ForegroundColor Cyan
   Write-Event "INICIO_RAID $map $($ip):$port $why".Trim() $t
@@ -515,8 +827,10 @@ function Start-Raid($ip, $port, $map, $sid, [datetime]$t, [string]$why = '') {
   if ($path.Count) { $dh = $path[-1].Hop; if ($path[-1].Ip -ne $ip) { $dh++ } }
   $targets.Add([pscustomobject]@{ Hop = $dh; Ip = $ip; Type = 'destino' })
   $script:raid.Targets = $targets.ToArray()
-  Write-Host (" {0} saltos, {1} alvos sondados 1x/s" -f $path.Count, $targets.Count)
-  foreach ($h in $path) { Write-Host ("   {0,2}  {1}" -f $h.Hop, $h.Ip) -ForegroundColor DarkGray }
+  Write-Host (" {0} saltos, {1} alvos do caminho + {2} referencias fixas, 1x/s" -f $path.Count, $targets.Count, $script:refs.Count)
+  Update-Rdap (@($path | ForEach-Object { $_.Ip }) + @($script:refs | ForEach-Object { $_.Ip })) 20
+  foreach ($h in $path) { Write-Host ("   {0,2}  {1,-15} {2}" -f $h.Hop, $h.Ip, (Get-RdapLabel $h.Ip)) -ForegroundColor DarkGray }
+  Sample-Link
 }
 
 function Finish-Raid([string]$why) {
@@ -554,8 +868,8 @@ function Handle-GameEvent($e) {
 function Read-Marks {
   if (-not (Test-Path -LiteralPath $MarksFile)) { return }
   foreach ($line in (Read-NewLines $MarksFile)) {
-    if ($line -notmatch '^(\d{4}-\d\d-\d\d \d\d:\d\d:\d\d\.\d{3})\|?(.*)$') { continue }
-    $m = [pscustomobject]@{ T = [datetime]::ParseExact($Matches[1], 'yyyy-MM-dd HH:mm:ss.fff', $inv); Note = $Matches[2].Trim() }
+    if ($line -notmatch "^($reIso)\|?(.*)$") { continue }
+    $m = [pscustomobject]@{ T = (Parse-Iso $Matches[1]); Note = $Matches[2].Trim() }
     Write-Host ("[{0}] MARCA de travamento em {1} {2}" -f (Get-Date -Format 'HH:mm:ss'), $m.T.ToString('HH:mm:ss'), $m.Note) -ForegroundColor Magenta
     Write-Event ("MARCA {0} {1}" -f (Ts $m.T), $m.Note).Trim()
     if ($script:raid) { $script:raid.Marks.Add($m) }
@@ -570,30 +884,136 @@ function Read-Marks {
 
 function Test-GameRunning { [bool](Get-Process -Name 'EscapeFromTarkov' -ErrorAction SilentlyContinue) }
 
+# ---------------------------------------------------------------- painel web (somente localhost)
+function Start-Web {
+  if ($WebPort -le 0) { return }
+  try {
+    $h = New-Object System.Net.HttpListener
+    $h.Prefixes.Add("http://localhost:$WebPort/")
+    $h.Start()
+    $script:http = $h
+    $script:httpTask = $h.GetContextAsync()
+    Write-Host "  painel web   : http://localhost:$WebPort/" -ForegroundColor Green
+    if (-not $NoBrowser) { try { Start-Process "http://localhost:$WebPort/" } catch {} }
+  } catch {
+    $script:http = $null
+    Write-Host "  painel web   : nao iniciou ($($_.Exception.Message)); o monitor segue normalmente" -ForegroundColor Yellow
+  }
+}
+
+function Send-Bytes($ctx, [byte[]]$b, [string]$ct, [int]$code = 200) {
+  $r = $ctx.Response
+  $r.StatusCode = $code; $r.ContentType = $ct; $r.Headers['Cache-Control'] = 'no-store'
+  $r.ContentLength64 = $b.Length
+  $r.OutputStream.Write($b, 0, $b.Length)
+  $r.OutputStream.Close()
+}
+function Send-Text($ctx, [string]$s, [int]$code) { Send-Bytes $ctx ([System.Text.Encoding]::UTF8.GetBytes($s)) 'text/plain; charset=utf-8' $code }
+
+function Get-WebState {
+  $script:noDns = $true   # nunca travar o painel esperando DNS reverso
+  try {
+    $r = $script:raid
+    $st = Get-LiveStats
+    $alvos = New-Object System.Collections.Generic.List[object]
+    foreach ($s in $st) {
+      $h = @(); if ($script:hist.ContainsKey($s.Ip)) { $h = @($script:hist[$s.Ip].ToArray()) }
+      $last = $null; if ($h.Count -and $h[-1] -ge 0) { $last = $h[-1] }
+      $alvos.Add([pscustomobject]@{ salto = $s.Hop; ip = $s.Ip; tipo = $s.Type; dono = (Get-RdapLabel $s.Ip); rtt = $last; perda60 = $s.LossPct; env = $s.Sent; hist = $h })
+    }
+    $ver = $null; $raidObj = $null
+    if ($r) {
+      $ver = (Get-PathVerdict @($st | Where-Object { $_.Type -notlike 'ref_*' -and $_.Sent -gt 0 }) $LossThreshold).Text
+      $raidObj = [pscustomobject]@{ mapa = $r.Map; ip = $r.Ip; porta = $r.Port; sid = $r.Sid; inicio = (Ts $r.Start); marcas = $r.Marks.Count; caminho = @($r.Path | ForEach-Object { [pscustomobject]@{ salto = $_.Hop; ip = $_.Ip } }) }
+    }
+    $clk = $null; if ($script:clock) { $clk = $script:clock.Text }
+    $lnk = $null; $med = $null; if ($script:link) { $lnk = $script:link.Text; $med = $script:link.Medium }
+    [pscustomobject]@{
+      agora = (Ts (Get-Date)); emRaid = [bool]$r; jogoAberto = $gameRunning; raid = $raidObj
+      alvos = $alvos.ToArray(); veredito = $ver; ultimaMilha = (Get-RefVerdict $st $LossThreshold)
+      conexao = $lnk; meio = $med; relogio = $clk; limite = $LossThreshold
+      eventos = @($script:recent.ToArray()); raids = @($script:sessionLines.ToArray()); csv = $csvPath
+    }
+  } finally { $script:noDns = $false }
+}
+
+function Handle-Http($ctx) {
+  $req = $ctx.Request; $p = $req.Url.AbsolutePath
+  if ($req.HttpMethod -eq 'GET' -and ($p -eq '/' -or $p -eq '/index.html')) {
+    $f = Join-Path $WebDir 'index.html'
+    if (Test-Path -LiteralPath $f) { Send-Bytes $ctx ([System.IO.File]::ReadAllBytes($f)) 'text/html; charset=utf-8' }
+    else { Send-Text $ctx 'web\index.html nao encontrado' 404 }
+    return
+  }
+  if ($req.HttpMethod -eq 'GET' -and $p -eq '/api/estado') {
+    $json = (Get-WebState) | ConvertTo-Json -Depth 6 -Compress
+    Send-Bytes $ctx ([System.Text.Encoding]::UTF8.GetBytes($json)) 'application/json; charset=utf-8'
+    return
+  }
+  if ($req.HttpMethod -eq 'POST' -and $p -eq '/api/marca') {
+    if ($req.Headers['X-NetMon'] -ne '1') { Send-Text $ctx 'proibido' 403; return }
+    $ago = 0; [void][int]::TryParse("$($req.QueryString['ago'])", [ref]$ago)
+    $ago = [Math]::Max(0, [Math]::Min(600, $ago))
+    $nota = ('web ' + ("$($req.QueryString['nota'])" -replace '[\r\n|,]', ' ')).Trim()
+    $t = (Get-Date).AddSeconds(-$ago)
+    [System.IO.File]::AppendAllText($MarksFile, (Ts $t) + '|' + $nota + "`r`n")
+    Send-Bytes $ctx ([System.Text.Encoding]::UTF8.GetBytes((@{ ok = $true; t = (Ts $t) } | ConvertTo-Json -Compress))) 'application/json; charset=utf-8'
+    return
+  }
+  Send-Text $ctx 'nao encontrado' 404
+}
+
+# Atende os pedidos pendentes sem bloquear (chamado varias vezes por segundo no laco principal).
+function Serve-Web {
+  if (-not $script:http) { return }
+  $n = 0
+  while ($script:httpTask -and $script:httpTask.IsCompleted -and $n -lt 20) {
+    $n++
+    $ctx = $null
+    try { $ctx = $script:httpTask.Result } catch {}
+    try { $script:httpTask = $script:http.GetContextAsync() } catch { $script:http = $null; return }
+    if ($ctx) {
+      try { Handle-Http $ctx }
+      catch { try { $ctx.Response.StatusCode = 500; $ctx.Response.Close() } catch {} }
+    }
+  }
+}
+
+# ---------------------------------------------------------------- inicio
 # marcas antigas nao contam: posiciona no fim do arquivo
 if (Test-Path -LiteralPath $MarksFile) { [void](Read-NewLines $MarksFile) }
 
-Write-Host "Tarkov NetMon - monitor passivo (sem admin, sem tocar no processo do jogo)" -ForegroundColor White
+Write-Host "Tarkov NetMon - monitor passivo (sem tocar no processo do jogo)" -ForegroundColor White
 Write-Host "  logs do jogo : $LogsDir"
 Write-Host "  CSV          : $csvPath"
 Write-Host "  resumo       : $SummaryFile"
 Write-Host "  gateway      : $($script:gw)"
-Write-Host "  marcas       : $MarksFile  (use marcar.cmd)"
-Write-Host "  Ctrl+C para encerrar (fecha a raid aberta e gera o resumo)."
+Write-Host "  referencias  : provedor $($RefProvedor -join ', ') | externo $($RefExterno -join ', ')"
+Write-Host "  marcas       : $MarksFile  (use marcar.cmd ou o painel web)"
+Write-Host '  sincronizando relogio...'
+$script:clock = Invoke-TimeSync
+Write-Event ('RELOGIO ' + $script:clock.Text)
+$clr = 'Gray'; if ($script:clock.Result -ne 'OK') { $clr = 'Yellow' }
+Write-Host "  relogio      : $($script:clock.Text)" -ForegroundColor $clr
+Sample-Link
+Write-Host "  conexao      : $($script:link.Text)"
+Update-Rdap (@($script:refs | ForEach-Object { $_.Ip }) + @($script:gw)) 15
+Start-Web
+Write-Host '  Ctrl+C para encerrar (fecha a raid aberta e gera o resumo).'
 
 $curDir = $null
 $lastDirCheck = [datetime]::MinValue
 $lastProcCheck = [datetime]::MinValue
 $lastGwCheck = Get-Date
 $lastStatus = Get-Date
-$gameRunning = $false
+$lastLink = Get-Date
 $goneSince = $null
 $testEnd = $null
 
 try {
   if ($TestTarget) {
-    $testEnd = (Get-Date).AddSeconds($TestSeconds)
     Start-Raid $TestTarget 0 'TESTE' ('teste-' + (Get-Date -Format 'HHmmss')) (Get-Date) '(modo teste)'
+    $testEnd = (Get-Date).AddSeconds($TestSeconds)
   }
 
   while ($true) {
@@ -636,36 +1056,61 @@ try {
     Read-Marks
 
     if (($tick - $lastGwCheck).TotalSeconds -ge 60 -and -not $script:raid) { $script:gw = Get-Gateway; $lastGwCheck = $tick }
+    if (($tick - $lastLink).TotalSeconds -ge 60) { Sample-Link; $lastLink = $tick }
 
-    # ---- sondagem paralela
-    $targets = $null
-    if ($script:raid) { $targets = $script:raid.Targets }
-    elseif ($script:gw) { $targets = @([pscustomobject]@{ Hop = 0; Ip = $script:gw; Type = 'gateway' }) }
-    if ($targets) {
+    # ---- sondagem paralela: caminho da raid (ou gateway) + referencias fixas
+    $targets = Get-CurrentTargets
+    if ($targets.Count) {
       $now = Get-Date
       $res = Invoke-ProbeRound $targets
       for ($i = 0; $i -lt $targets.Count; $i++) {
-        $tg = $targets[$i]; $x = $res[$i]
-        $l60 = Push-Win $tg.Ip (-not $x.Ok)
-        Write-Row $now $tg.Hop $tg.Type $tg.Ip $x.Rtt (-not $x.Ok) $l60 ''
+        $tg = $targets[$i]; $x = $res[$i]; $lost = (-not $x.Ok)
+        $l60 = Push-Win $tg.Ip $lost
+        Push-Hist $tg.Ip $x.Rtt $lost
+        Add-SessAgg $tg $lost
+        $hopTxt = $tg.Hop; if ($tg.Hop -lt 0) { $hopTxt = 'ref' }
+        Write-Row $now $hopTxt $tg.Type $tg.Ip $x.Rtt $lost $l60 ''
         if ($script:raid) { $script:raid.Records.Add([pscustomobject]@{ T = $now; Hop = $tg.Hop; Ip = $tg.Ip; Type = $tg.Type; Ok = $x.Ok; Rtt = $x.Rtt }) }
       }
-      if ($script:raid -and ($now - $lastStatus).TotalSeconds -ge 30) {
+      if (($now - $lastStatus).TotalSeconds -ge 30) {
         $lastStatus = $now
-        $di = $targets.Count - 1
-        $q = $script:win[$targets[$di].Ip]; $c = 0; foreach ($y in $q) { if ($y) { $c++ } }
-        Write-Host ("[{0}] {1} {2} | destino: perda 60s {3}%  rtt {4} ms" -f $now.ToString('HH:mm:ss'), $script:raid.Map, $script:raid.Ip, (F (100.0 * $c / $q.Count) 1), (F $res[$di].Rtt 0))
+        $script:noDns = $true
+        try {
+          $ls = Get-LiveStats
+          $refv = (Get-RefVerdict $ls $LossThreshold)
+          if ($script:raid) {
+            $ds = $ls | Where-Object { $_.Type -eq 'destino' } | Select-Object -First 1
+            $di = [Array]::IndexOf($targets, ($targets | Where-Object { $_.Type -eq 'destino' } | Select-Object -First 1))
+            Write-Host ("[{0}] {1} {2} | destino: perda 60s {3}%  rtt {4} ms" -f $now.ToString('HH:mm:ss'), $script:raid.Map, $script:raid.Ip, (F $ds.LossPct 1), (F $res[$di].Rtt 0))
+          }
+          Write-Host ("[{0}] referencias 60s: {1}" -f $now.ToString('HH:mm:ss'), $refv) -ForegroundColor DarkGray
+        } finally { $script:noDns = $false }
       }
     }
 
-    $el = ((Get-Date) - $tick).TotalMilliseconds
-    if ($el -lt 1000) { Start-Sleep -Milliseconds ([int](1000 - $el)) }
+    # espera ate completar 1 s, atendendo o painel web enquanto isso
+    do {
+      Serve-Web
+      $el = ((Get-Date) - $tick).TotalMilliseconds
+      if ($el -lt 1000) { Start-Sleep -Milliseconds ([int][Math]::Min(50, 1000 - $el)) }
+    } while ($el -lt 1000)
   }
 } finally {
   if ($script:raid) { Finish-Raid 'monitor encerrado' }
+  $sumL = New-Object System.Collections.Generic.List[string]
+  $sumL.Add('')
+  $sumL.Add("REFERENCIAS FIXAS - SESSAO INTEIRA (dentro e fora de raid), ate $(Ts (Get-Date)):")
+  $agg = @($script:sessAgg.Values | Where-Object { $_.Type -eq 'gateway' -or $_.Type -like 'ref_*' })
+  foreach ($a in $agg) { $sumL.Add(('  {0,-15} {1,-13} enviados {2,7}  perdidos {3,6}  perda {4,7}%' -f $a.Ip, $a.Type, $a.Sent, $a.Lost, (F $a.LossPct 3))) }
+  $script:noDns = $true
+  if ($agg.Count) { $sumL.Add("  LEITURA: $(Get-RefVerdict $agg $LossThreshold)") }
+  if ($script:clock) { $sumL.Add("  RELOGIO: $($script:clock.Text)") }
+  try { [System.IO.File]::AppendAllText($SummaryFile, (($sumL -join "`r`n") + "`r`n"), (New-Object System.Text.UTF8Encoding($true))) } catch {}
+  if ($script:http) { try { $script:http.Stop(); $script:http.Close() } catch {} }
   if ($script:w) { $script:w.Dispose() }
   Write-Host ''
   Write-Host '================ RESUMO DESTA SESSAO ================' -ForegroundColor White
-  if ($script:sessionLines.Count) { foreach ($l in $script:sessionLines) { Write-Host $l } } else { Write-Host '(nenhuma raid medida)' }
+  if ($script:sessionLines.Count) { foreach ($x in $script:sessionLines) { Write-Host $x } } else { Write-Host '(nenhuma raid medida)' }
+  foreach ($x in $sumL) { Write-Host $x }
   Write-Host "CSV: $csvPath"
 }

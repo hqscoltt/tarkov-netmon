@@ -16,7 +16,7 @@ $inv = [System.Globalization.CultureInfo]::InvariantCulture
 
 function Add-Mark([int]$secondsAgo = 0, [string]$note = '') {
   $t = (Get-Date).AddSeconds(-$secondsAgo)
-  $line = $t.ToString('yyyy-MM-dd HH:mm:ss.fff', $inv)
+  $line = $t.ToString('yyyy-MM-ddTHH:mm:ss.fffzzz', $inv)   # ISO 8601 com fuso
   if ($note) { $line += '|' + ($note -replace '[\r\n|]', ' ') }
   [System.IO.File]::AppendAllText($file, $line + "`r`n")
   $t

@@ -1,0 +1,230 @@
+<!DOCTYPE html>
+<html lang="pt-BR">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Tarkov NetMon — ao vivo</title>
+<style>
+  :root {
+    --bg: #0f1115; --panel: #171a21; --line: #262b36; --text: #e6e8ee; --muted: #8b93a7;
+    --ok: #3fb950; --warn: #d29922; --bad: #f85149; --accent: #58a6ff; --ref: #a371f7;
+  }
+  * { box-sizing: border-box; }
+  body { margin: 0; background: var(--bg); color: var(--text); font: 14px/1.4 "Segoe UI", system-ui, sans-serif; }
+  header { display: flex; flex-wrap: wrap; gap: 12px; align-items: center; justify-content: space-between; padding: 12px 18px; border-bottom: 1px solid var(--line); background: var(--panel); position: sticky; top: 0; z-index: 2; }
+  h1 { font-size: 16px; margin: 0; letter-spacing: .3px; }
+  .pill { display: inline-block; padding: 2px 10px; border-radius: 999px; font-size: 12px; font-weight: 600; border: 1px solid var(--line); }
+  .pill.on { background: rgba(63,185,80,.15); color: var(--ok); border-color: rgba(63,185,80,.4); }
+  .pill.off { color: var(--muted); }
+  .pill.err { background: rgba(248,81,73,.15); color: var(--bad); border-color: rgba(248,81,73,.4); }
+  main { padding: 16px 18px; display: grid; gap: 14px; grid-template-columns: minmax(0, 2fr) minmax(300px, 1fr); }
+  @media (max-width: 1000px) { main { grid-template-columns: 1fr; } }
+  section { background: var(--panel); border: 1px solid var(--line); border-radius: 10px; padding: 12px 14px; min-width: 0; }
+  section h2 { font-size: 12px; text-transform: uppercase; letter-spacing: .8px; color: var(--muted); margin: 0 0 10px; }
+  .verdict { padding: 10px 12px; border-radius: 8px; margin-bottom: 8px; border-left: 4px solid var(--muted); background: #11141a; }
+  .verdict.ok { border-left-color: var(--ok); }
+  .verdict.bad { border-left-color: var(--bad); }
+  .verdict.warn { border-left-color: var(--warn); }
+  .verdict b { display: block; font-size: 11px; color: var(--muted); text-transform: uppercase; letter-spacing: .6px; margin-bottom: 2px; }
+  table { width: 100%; border-collapse: collapse; font-variant-numeric: tabular-nums; }
+  th, td { padding: 5px 6px; text-align: left; border-bottom: 1px solid var(--line); white-space: nowrap; }
+  th { font-size: 11px; color: var(--muted); font-weight: 600; text-transform: uppercase; letter-spacing: .5px; }
+  td.num { text-align: right; }
+  tr.ref td:first-child { color: var(--ref); }
+  tr.dest td { font-weight: 600; }
+  .loss0 { color: var(--ok); } .loss1 { color: var(--warn); } .loss2 { color: var(--bad); } .lossna { color: var(--muted); }
+  canvas.spark { width: 100%; min-width: 120px; max-width: 280px; height: 26px; display: block; }
+  td.sparkcell { width: 34%; }
+  td.dono { color: var(--muted); font-size: 12px; max-width: 220px; overflow: hidden; text-overflow: ellipsis; }
+  .meta { color: var(--muted); font-size: 12px; word-break: break-word; }
+  .meta div { margin: 3px 0; }
+  .marks { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; }
+  button { font: inherit; border: 1px solid var(--line); background: #222734; color: var(--text); padding: 7px 12px; border-radius: 8px; cursor: pointer; }
+  button:hover { border-color: var(--accent); }
+  button.big { background: #b4302b; border-color: #d4433c; font-weight: 700; font-size: 16px; padding: 10px 18px; }
+  input[type=text] { font: inherit; background: #0f1115; color: var(--text); border: 1px solid var(--line); border-radius: 8px; padding: 7px 10px; flex: 1; min-width: 160px; }
+  ul.ev { list-style: none; margin: 0; padding: 0; max-height: 320px; overflow: auto; font-size: 12px; }
+  ul.ev li { padding: 3px 0; border-bottom: 1px dashed var(--line); word-break: break-word; }
+  ul.ev li .t { color: var(--muted); margin-right: 6px; }
+  ul.ev li.jogo { color: var(--bad); } ul.ev li.marca { color: #f0a6ff; }
+  .rule { font-size: 12px; color: var(--muted); margin-top: 8px; }
+  .full { grid-column: 1 / -1; }
+  #toast { color: var(--ok); font-size: 12px; }
+</style>
+</head>
+<body>
+<header>
+  <h1>Tarkov NetMon <span class="meta">· painel ao vivo</span></h1>
+  <div>
+    <span id="pRaid" class="pill off">fora de raid</span>
+    <span id="pJogo" class="pill off">jogo fechado</span>
+    <span id="pMeio" class="pill off">meio ?</span>
+    <span id="pConn" class="pill off">conectando…</span>
+  </div>
+</header>
+
+<main>
+  <section class="full">
+    <h2>Marcar travamento</h2>
+    <div class="marks">
+      <button class="big" data-ago="0">TRAVOU AGORA</button>
+      <button data-ago="15">foi há 15 s</button>
+      <button data-ago="30">foi há 30 s</button>
+      <button data-ago="60">foi há 60 s</button>
+      <input type="text" id="nota" placeholder="nota opcional (ex.: teleporte, tiro não registrou)">
+      <span id="toast"></span>
+    </div>
+  </section>
+
+  <section>
+    <h2 id="tituloCaminho">Alvos sondados (1x por segundo · janela de 60 s)</h2>
+    <div id="verdicts"></div>
+    <table>
+      <thead><tr><th>salto</th><th>ip</th><th>tipo</th><th>dono (ASN)</th><th class="num">rtt</th><th class="num">perda 60s</th><th>últimos 120 s (vermelho = perdido)</th></tr></thead>
+      <tbody id="tb"></tbody>
+    </table>
+    <div class="rule">Regra: perda em salto intermediário só conta se persistir em todos os saltos seguintes até o destino. O número que vale é o do último salto.</div>
+  </section>
+
+  <div style="display:grid; gap:14px; align-content:start; min-width:0">
+    <section>
+      <h2>Raid atual</h2>
+      <div class="meta" id="raidInfo">—</div>
+    </section>
+    <section>
+      <h2>Conexão e relógio</h2>
+      <div class="meta">
+        <div id="conexao">—</div>
+        <div id="relogio">—</div>
+        <div id="agora">—</div>
+      </div>
+    </section>
+    <section>
+      <h2>Raids desta sessão</h2>
+      <ul class="ev" id="raids"><li class="meta">nenhuma ainda</li></ul>
+    </section>
+    <section>
+      <h2>Eventos</h2>
+      <ul class="ev" id="eventos"></ul>
+    </section>
+  </div>
+</main>
+
+<script>
+const $ = (id) => document.getElementById(id);
+const esc = (s) => String(s ?? '').replace(/[&<>"]/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c]));
+const fmt = (v, d = 0) => (v === null || v === undefined) ? '—' : Number(v).toFixed(d);
+const lossClass = (v, lim) => (v === null || v === undefined) ? 'lossna' : v >= lim * 4 ? 'loss2' : v >= lim ? 'loss1' : 'loss0';
+const TIPO = { gateway: 'gateway', salto: 'salto', destino: 'destino', ref_provedor: 'ref. provedor', ref_externo: 'ref. externo' };
+
+function spark(canvas, hist) {
+  const dpr = window.devicePixelRatio || 1;
+  const w = canvas.clientWidth, h = canvas.clientHeight;
+  canvas.width = w * dpr; canvas.height = h * dpr;
+  const g = canvas.getContext('2d'); g.scale(dpr, dpr); g.clearRect(0, 0, w, h);
+  if (!hist || !hist.length) return;
+  const ok = hist.filter((v) => v >= 0);
+  const max = Math.max(5, ...ok) * 1.15;
+  const n = 120, step = w / (n - 1), off = n - hist.length;
+  g.strokeStyle = '#58a6ff'; g.lineWidth = 1.2; g.beginPath();
+  let pen = false;
+  hist.forEach((v, i) => {
+    const x = (i + off) * step;
+    if (v < 0) { pen = false; return; }
+    const y = h - 2 - (v / max) * (h - 4);
+    if (!pen) { g.moveTo(x, y); pen = true; } else g.lineTo(x, y);
+  });
+  g.stroke();
+  g.fillStyle = '#f85149';
+  hist.forEach((v, i) => { if (v < 0) g.fillRect((i + off) * step - 1, 0, 2, h); });
+}
+
+function verdictBox(title, text, lim) {
+  if (!text) return '';
+  let cls = 'ok';
+  if (/DEGRADACAO|PERDA JA NO GATEWAY|PERDA ATE O PROVEDOR/.test(text)) cls = 'bad';
+  else if (/perda so nas referencias|nao avaliado|SEM DADOS/.test(text)) cls = 'warn';
+  return `<div class="verdict ${cls}"><b>${esc(title)}</b>${esc(text)}</div>`;
+}
+
+let rowsKey = '';
+function render(s) {
+  const lim = s.limite || 0.5;
+  $('pConn').className = 'pill on'; $('pConn').textContent = 'ao vivo';
+  $('pRaid').className = 'pill ' + (s.emRaid ? 'on' : 'off');
+  $('pRaid').textContent = s.emRaid ? `EM RAID · ${s.raid.mapa}` : 'fora de raid';
+  $('pJogo').className = 'pill ' + (s.jogoAberto ? 'on' : 'off');
+  $('pJogo').textContent = s.jogoAberto ? 'jogo aberto' : 'jogo fechado';
+  $('pMeio').className = 'pill ' + (s.meio === 'cabo' ? 'on' : s.meio === 'Wi-Fi' ? 'err' : 'off');
+  $('pMeio').textContent = s.meio ? (s.meio === 'cabo' ? 'cabo' : s.meio) : 'meio ?';
+
+  $('verdicts').innerHTML =
+    (s.emRaid ? verdictBox('Caminho até o servidor (últimos 60 s)', s.veredito, lim) : '') +
+    verdictBox('Última milha · referências fixas (últimos 60 s)', s.ultimaMilha, lim);
+
+  const alvos = s.alvos || [];
+  const key = alvos.map((a) => a.ip).join(',');
+  const tb = $('tb');
+  if (key !== rowsKey) {
+    rowsKey = key;
+    tb.innerHTML = alvos.map((a, i) => {
+      const cls = a.tipo.startsWith('ref') ? 'ref' : a.tipo === 'destino' ? 'dest' : '';
+      return `<tr class="${cls}"><td>${a.salto < 0 ? 'ref' : a.salto}</td><td>${esc(a.ip)}</td><td>${esc(TIPO[a.tipo] || a.tipo)}</td><td class="dono" title="${esc(a.dono)}">${esc(a.dono)}</td>` +
+        `<td class="num" id="r${i}"></td><td class="num" id="l${i}"></td><td class="sparkcell"><canvas class="spark" id="c${i}"></canvas></td></tr>`;
+    }).join('');
+  }
+  alvos.forEach((a, i) => {
+    $('r' + i).textContent = a.rtt === null ? 'perdido' : fmt(a.rtt) + ' ms';
+    const l = $('l' + i);
+    l.textContent = a.perda60 === null ? '—' : fmt(a.perda60, 1) + '%';
+    l.className = 'num ' + lossClass(a.perda60, lim);
+    spark($('c' + i), a.hist);
+  });
+
+  if (s.raid) {
+    const r = s.raid;
+    $('raidInfo').innerHTML = `<div><b>${esc(r.mapa)}</b> · servidor ${esc(r.ip)}:${esc(r.porta)}</div>` +
+      `<div>Sid ${esc(r.sid)}</div><div>início ${esc(r.inicio)} · marcas ${r.marcas}</div>` +
+      `<div>caminho: ${r.caminho.map((h) => esc(h.salto + ' ' + h.ip)).join(' → ')}</div>`;
+  } else $('raidInfo').textContent = 'fora de raid — sondando gateway e referências fixas';
+
+  $('conexao').textContent = 'Conexão: ' + (s.conexao || '—');
+  $('relogio').textContent = 'Relógio: ' + (s.relogio || '—');
+  $('agora').textContent = 'Agora: ' + s.agora;
+
+  const raids = s.raids || [];
+  $('raids').innerHTML = raids.length ? raids.slice().reverse().map((l) => `<li class="${/DEGRADADO/.test(l) ? 'jogo' : ''}">${esc(l)}</li>`).join('') : '<li class="meta">nenhuma ainda</li>';
+
+  const ev = (s.eventos || []).slice().reverse().filter((e) => !/^CONEXAO /.test(e.texto) || e === s.eventos[s.eventos.length - 1]);
+  $('eventos').innerHTML = ev.map((e) => {
+    const c = /^JOGO_/.test(e.texto) ? 'jogo' : /^MARCA/.test(e.texto) ? 'marca' : '';
+    return `<li class="${c}"><span class="t">${esc(e.t.slice(11, 19))}</span>${esc(e.texto)}</li>`;
+  }).join('');
+}
+
+async function tick() {
+  try {
+    const r = await fetch('/api/estado', { cache: 'no-store' });
+    if (!r.ok) throw new Error(r.status);
+    render(await r.json());
+  } catch (e) {
+    $('pConn').className = 'pill err'; $('pConn').textContent = 'monitor parado?';
+  } finally {
+    setTimeout(tick, 1000);
+  }
+}
+
+document.querySelectorAll('button[data-ago]').forEach((b) => b.addEventListener('click', async () => {
+  const ago = b.dataset.ago, nota = encodeURIComponent($('nota').value || '');
+  try {
+    const r = await fetch(`/api/marca?ago=${ago}&nota=${nota}`, { method: 'POST', headers: { 'X-NetMon': '1' } });
+    const j = await r.json();
+    $('toast').textContent = 'marca gravada: ' + j.t.slice(11, 19);
+    $('nota').value = '';
+  } catch (e) { $('toast').textContent = 'falhou ao gravar a marca'; }
+}));
+
+tick();
+</script>
+</body>
+</html>
