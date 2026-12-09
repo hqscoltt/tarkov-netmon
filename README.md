@@ -16,7 +16,7 @@ Diagnóstico de rede **passivo** para Escape from Tarkov no Windows. Ele descobr
    - detecta o servidor (IP, porta, mapa e região) pelo log do jogo;
    - roda um traceroute;
    - sonda em paralelo cada salto do caminho e o servidor.
-4. Sentiu travamento? Clique em **TRAVOU AGORA** no painel web ou no `marcar.cmd`, de preferência num segundo monitor. Também dá para marcar depois, com **foi há 15/30/60 s**.
+4. Sentiu travamento? Se quiser, abra o `marcar.cmd` e clique em **TRAVOU AGORA**, de preferência num segundo monitor. Também dá para marcar depois, com **foi há 15/30/60 s**.
 5. No fim, feche a janela do monitor (ou aperte Ctrl+C). Tudo fica na pasta `dados\`.
 
 ## Painel web ao vivo
@@ -27,7 +27,6 @@ O painel em http://localhost:8765/ só pode ser aberto no próprio PC e é atual
 - o veredito do caminho e o da última milha, sempre sobre os últimos 60 s;
 - cada alvo com RTT, perda nos últimos 60 s e um gráfico dos últimos 120 s, com as perdas em vermelho;
 - o meio de conexão (cabo ou Wi-Fi), o status do relógio, os eventos do jogo e as raids já fechadas;
-- os botões de marcar travamento.
 
 Para usar outra porta, rode com `-WebPort 9000`. Para desligar o painel, use `-WebPort 0`. Para não abrir o navegador sozinho, use `-NoBrowser`.
 
